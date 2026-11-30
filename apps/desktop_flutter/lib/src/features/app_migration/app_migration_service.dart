@@ -421,13 +421,21 @@ class AppMigrationService {
   }
 
   Future<Map<String, dynamic>> _runPowerShell(String script) async {
-    final result = await Process.run('powershell', [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      script,
-    ]);
+    // 回退扫描与 Rust 使用同一输出编码，避免把系统代码页猜成 UTF-8。
+    const utf8Output =
+        r'[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)';
+    final result = await Process.run(
+      'powershell',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        '$utf8Output\n$script',
+      ],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
     if (result.exitCode != 0) {
       throw AppMigrationException('应用迁移扫描失败：${result.stderr}');
     }

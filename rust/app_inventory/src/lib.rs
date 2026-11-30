@@ -1,4 +1,4 @@
-﻿//! 已安装应用与目标卷盘点：通过本机 PowerShell 读取注册表/磁盘信息。
+//! 已安装应用与目标卷盘点：通过本机 PowerShell 读取注册表/磁盘信息。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,7 +128,10 @@ fn parse_app(value: &Value) -> Option<MigratableApp> {
                     .map(|n| n.max(0) as u64)
             })
             .unwrap_or(0),
-        running: value.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+        running: value
+            .get("running")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         compatibility: value
             .get("compatibility")
             .and_then(|v| v.as_str())
@@ -178,19 +181,44 @@ fn parse_volume(value: &Value) -> Option<MigrationTargetVolume> {
 }
 
 fn run_powershell(script: &str) -> Result<Value, String> {
+    // Windows PowerShell 的默认输出受系统代码页影响，显式约定 UTF-8 JSON。
+    let command = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{script}");
     let output = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &command,
+        ])
         .output()
         .map_err(|err| format!("启动 PowerShell 失败: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("应用盘点扫描失败: {stderr}"));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str(stdout.trim()).map_err(|err| format!("解析扫描结果失败: {err}"))
+    serde_json::from_slice(&output.stdout).map_err(|err| format!("解析扫描结果失败: {err}"))
 }
 
 /// 供烟雾测试使用。
 pub fn crate_id() -> &'static str {
     "c_drive_manager_app_inventory"
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::run_powershell;
+
+    #[test]
+    fn powershell_preserves_chinese_inventory_fields() {
+        // 使用 Windows PowerShell 的实际输出验证名称和规则说明的往返编码。
+        let result = run_powershell(
+            "@{name='腾讯会议';publisher='腾讯科技';bitness='32 位';reason='应用安装于 C 盘'} | ConvertTo-Json -Compress",
+        )
+        .unwrap();
+        assert_eq!(result["name"], "腾讯会议");
+        assert_eq!(result["publisher"], "腾讯科技");
+        assert_eq!(result["bitness"], "32 位");
+        assert_eq!(result["reason"], "应用安装于 C 盘");
+    }
 }

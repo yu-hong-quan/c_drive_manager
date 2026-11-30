@@ -4,7 +4,7 @@ C 盘管家是一个面向 Windows 10/11 的本地磁盘空间管理工具。V1.
 
 ## 下载安装
 
-[下载 Windows 安装包（x64）](https://github.com/yu-hong-quan/c_drive_manager/releases/download/v1.0.0/CDriveManager-Setup-1.0.0.exe) · [查看所有版本](https://github.com/yu-hong-quan/c_drive_manager/releases)
+[下载 Windows 安装包（x64）](https://github.com/yu-hong-quan/c_drive_manager/releases/download/v1.0.1/CDriveManager-Setup-1.0.1.exe) · [查看所有版本](https://github.com/yu-hong-quan/c_drive_manager/releases)
 
 ## Architecture
 
@@ -49,7 +49,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\build_installer.ps1
 安装包输出路径：
 
 ```text
-dist\CDriveManager-Setup-1.0.0.exe
+dist\CDriveManager-Setup-1.0.1.exe
 ```
 
 用户双击该安装程序，按向导即可安装到电脑（开始菜单可启动，支持卸载）。

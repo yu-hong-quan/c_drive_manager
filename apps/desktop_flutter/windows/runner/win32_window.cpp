@@ -44,6 +44,13 @@ HICON LoadAppIcon(int width, int height) {
       width, height, LR_DEFAULTCOLOR | LR_SHARED));
 }
 
+// 保留一像素 DWM 边框，用系统合成器生成窗口之外的阴影。
+void UpdateWindowShadow(HWND window) {
+  const int edge = IsZoomed(window) ? 0 : 1;
+  const MARGINS margins{edge, edge, edge, edge};
+  DwmExtendFrameIntoClientArea(window, &margins);
+}
+
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
 // This API is only needed for PerMonitor V1 awareness mode.
 void EnableFullDpiSupportIfAvailable(HWND hwnd) {
@@ -141,10 +148,8 @@ bool Win32Window::Create(const std::wstring& title,
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double scale_factor = dpi / 96.0;
 
-  // Flutter draws the entire title/navigation bar; keep Windows chrome hidden
-  // while preserving taskbar and native minimize/maximize semantics.
-  constexpr DWORD window_style =
-      WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+  // 保留系统窗口样式以支持阴影和贴靠，WM_NCCALCSIZE 隐藏原生标题栏。
+  constexpr DWORD window_style = WS_OVERLAPPEDWINDOW;
   HWND window = CreateWindow(
       window_class, title.c_str(), window_style,
       Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
@@ -155,8 +160,6 @@ bool Win32Window::Create(const std::wstring& title,
     return false;
   }
 
-  SetWindowLongPtr(window, GWL_STYLE,
-                   GetWindowLongPtr(window, GWL_STYLE) & ~WS_CAPTION);
   HICON large_icon =
       LoadAppIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
   HICON small_icon = LoadAppIcon(GetSystemMetrics(SM_CXSMICON),
@@ -169,6 +172,7 @@ bool Win32Window::Create(const std::wstring& title,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
   UpdateTheme(window);
+  UpdateWindowShadow(window);
 
   return OnCreate();
 }
@@ -204,9 +208,17 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_NCCALCSIZE:
-      // Remove the non-client title area even when Windows recalculates the
-      // frame after DPI, maximize, or theme changes.
       if (wparam == TRUE) {
+        // 最大化时隐藏的系统边框可能超出工作区，保留完整的 Flutter 内容。
+        if (IsZoomed(hwnd)) {
+          MONITORINFO monitor_info{};
+          monitor_info.cbSize = sizeof(monitor_info);
+          if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                             &monitor_info)) {
+            auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+            IntersectRect(&params->rgrc[0], &params->rgrc[0], &monitor_info.rcWork);
+          }
+        }
         return 0;
       }
       break;
@@ -230,6 +242,7 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
     case WM_SIZE: {
+      UpdateWindowShadow(hwnd);
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
         // Size and position the child window.
@@ -240,9 +253,14 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
+      UpdateWindowShadow(hwnd);
       if (child_content_ != nullptr) {
         SetFocus(child_content_);
       }
+      return 0;
+
+    case WM_DWMCOMPOSITIONCHANGED:
+      UpdateWindowShadow(hwnd);
       return 0;
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:

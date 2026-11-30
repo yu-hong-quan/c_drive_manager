@@ -4,7 +4,7 @@
 
 #define MyAppName "C 盘管家"
 #define MyAppNameEn "CDriveManager"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "C 盘管家"
 #define MyAppExeName "c_drive_manager.exe"
 
