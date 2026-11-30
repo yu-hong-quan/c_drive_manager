@@ -1,4 +1,4 @@
-﻿//! 隔离区引擎：移入、索引、恢复、到期清理。
+//! 隔离区引擎：移入、索引、恢复、到期清理。
 //!
 //! 空间不足时返回 QUARANTINE_SPACE_INSUFFICIENT，禁止自动永久删除。
 
@@ -9,7 +9,11 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+// 同一进程中的 FFI 调用共享索引，避免并行读改写覆盖记录。
+static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +108,22 @@ impl QuarantineService {
         Ok(items)
     }
 
-    pub fn quarantine_files(&self, candidates: &[QuarantineCandidate]) -> Result<MoveResult, String> {
+    pub fn quarantine_files(
+        &self,
+        candidates: &[QuarantineCandidate],
+    ) -> Result<MoveResult, String> {
+        self.quarantine_files_until(candidates, &|| false)
+    }
+
+    /// 在完整处理一个文件后响应取消，已移动的文件仍写入隔离索引。
+    pub fn quarantine_files_until(
+        &self,
+        candidates: &[QuarantineCandidate],
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<MoveResult, String> {
+        let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
         let list = dedupe(candidates);
+        let total = list.len();
         let needed: u64 = list.iter().map(|c| c.bytes).sum();
         let root = self.resolve_root()?;
         if !has_enough_space(&root, needed) {
@@ -126,7 +144,13 @@ impl QuarantineService {
         let mut skipped_files = 0u32;
         let mut failed_files = 0u32;
 
-        for candidate in list {
+        let mut error_code = None;
+        for (position, candidate) in list.into_iter().enumerate() {
+            if should_cancel() {
+                skipped_files += (total - position) as u32;
+                error_code = Some("CANCELLED".into());
+                break;
+            }
             let source = PathBuf::from(&candidate.path);
             if !source.exists() {
                 skipped_files += 1;
@@ -149,11 +173,12 @@ impl QuarantineService {
             skipped_files,
             failed_files,
             items: created,
-            error_code: None,
+            error_code,
         })
     }
 
     pub fn restore_items(&self, ids: &[String]) -> Result<ActionResult, String> {
+        let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
         let mut index = load_index()?;
         let mut success = 0u32;
         let mut failed = 0u32;
@@ -173,9 +198,8 @@ impl QuarantineService {
             if let Some(parent) = target.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            match fs::copy(&quarantined, &target) {
-                Ok(_) => {
-                    let _ = fs::remove_file(&quarantined);
+            match copy_then_remove(&quarantined, &target) {
+                Ok(()) => {
                     bytes += item.bytes;
                     success += 1;
                     index.remove(pos);
@@ -192,6 +216,7 @@ impl QuarantineService {
     }
 
     pub fn purge_items(&self, ids: &[String]) -> Result<ActionResult, String> {
+        let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
         let mut index = load_index()?;
         let mut success = 0u32;
         let mut failed = 0u32;
@@ -203,14 +228,21 @@ impl QuarantineService {
             };
             let item = index.remove(pos);
             let path = PathBuf::from(&item.quarantine_path);
-            if path.exists() {
-                if fs::remove_file(&path).is_err() {
+            match fs::remove_file(&path) {
+                Ok(()) => bytes += item.bytes,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && path.parent().is_some_and(|parent| parent.is_dir()) =>
+                {
+                    // 文件已在应用外删除，允许移除记录，实际释放量仍为零。
+                }
+                Err(_) => {
                     failed += 1;
+                    // 目标盘离线时保留记录，重新连接后仍可恢复。
                     index.push(item);
                     continue;
                 }
             }
-            bytes += item.bytes;
             success += 1;
         }
         save_index(&index)?;
@@ -278,8 +310,7 @@ impl QuarantineService {
         if same_volume {
             fs::rename(source, &target).map_err(|e| e.to_string())?;
         } else {
-            fs::copy(source, &target).map_err(|e| e.to_string())?;
-            fs::remove_file(source).map_err(|e| e.to_string())?;
+            copy_then_remove(source, &target).map_err(|e| e.to_string())?;
         }
         let meta = fs::metadata(&target).map_err(|e| e.to_string())?;
         let bytes = if candidate.bytes > 0 {
@@ -344,7 +375,9 @@ fn index_path() -> PathBuf {
             std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())
         )
     });
-    PathBuf::from(appdata).join("CDriveManager").join("quarantine_index.json")
+    PathBuf::from(appdata)
+        .join("CDriveManager")
+        .join("quarantine_index.json")
 }
 
 fn load_index() -> Result<Vec<QuarantineItem>, String> {
@@ -355,7 +388,8 @@ fn load_index() -> Result<Vec<QuarantineItem>, String> {
     let mut file = fs::File::open(&path).map_err(|e| e.to_string())?;
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(|e| e.to_string())?;
-    let parsed: IndexFile = serde_json::from_str(&text).unwrap_or(IndexFile { items: vec![] });
+    let parsed: IndexFile =
+        serde_json::from_str(&text).map_err(|e| format!("隔离索引无法读取：{e}"))?;
     Ok(parsed.items)
 }
 
@@ -369,9 +403,43 @@ fn save_index(items: &[QuarantineItem]) -> Result<(), String> {
         "updatedAt": chrono_like_now(),
         "items": items,
     });
-    let mut file = fs::File::create(&path).map_err(|e| e.to_string())?;
+    // 先落盘再替换索引，读者始终能看到一份完整 JSON。
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create(&temporary).map_err(|e| e.to_string())?;
     file.write_all(payload.to_string().as_bytes())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(&temporary, &path).map_err(|e| e.to_string())
+}
+
+// 原子取得目标文件名，确保恢复时即便有其他程序同时写入，也不会覆盖已有文件。
+fn copy_then_remove(source: &Path, target: &Path) -> std::io::Result<()> {
+    let mut input = fs::File::open(source)?;
+    let metadata = input.metadata()?;
+    let mut output = fs::File::create_new(target)?;
+    let copied = (|| {
+        let bytes = std::io::copy(&mut input, &mut output)?;
+        if bytes != metadata.len() {
+            return Err(std::io::Error::other("复制时文件大小发生变化"));
+        }
+        let mut times = fs::FileTimes::new();
+        if let Ok(modified) = metadata.modified() {
+            times = times.set_modified(modified);
+        }
+        if let Ok(accessed) = metadata.accessed() {
+            times = times.set_accessed(accessed);
+        }
+        output.set_times(times)?;
+        output.sync_all()
+    })();
+    drop(input);
+    drop(output);
+    let result = copied.and_then(|_| fs::remove_file(source));
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    result
 }
 
 fn dedupe(candidates: &[QuarantineCandidate]) -> Vec<QuarantineCandidate> {
@@ -438,4 +506,32 @@ fn simple_hash(input: &str) -> u64 {
 
 pub fn crate_id() -> &'static str {
     "c_drive_manager_quarantine"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_never_overwrites_existing_file() {
+        let dir = std::env::temp_dir().join(format!("cdm-restore-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let archived = dir.join("archived.bin");
+        let original = dir.join("original.bin");
+        fs::write(&archived, b"archived").unwrap();
+        fs::write(&original, b"new").unwrap();
+
+        assert_eq!(
+            copy_then_remove(&archived, &original).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&archived).unwrap(), b"archived");
+        assert_eq!(fs::read(&original).unwrap(), b"new");
+
+        fs::remove_file(&original).unwrap();
+        copy_then_remove(&archived, &original).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"archived");
+        assert!(!archived.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

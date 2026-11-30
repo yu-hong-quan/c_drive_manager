@@ -1,39 +1,32 @@
 import 'package:flutter/material.dart';
 
-/// Shows product dialogs with a consistent scale/fade entrance and reverse exit.
+/// 统一弹窗进退场，并保留模态弹窗的键盘焦点管理。
 Future<T?> showAnimatedAppDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool barrierDismissible = true,
 }) {
+  final reduceMotion = MediaQuery.disableAnimationsOf(context);
   return Navigator.of(context, rootNavigator: true).push<T>(
-    PageRouteBuilder<T>(
-      opaque: false,
+    RawDialogRoute<T>(
       barrierDismissible: barrierDismissible,
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       barrierColor: Colors.black.withAlpha(72),
-      transitionDuration: const Duration(milliseconds: 240),
-      reverseTransitionDuration: const Duration(milliseconds: 180),
+      transitionDuration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
+      traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
       pageBuilder: (routeContext, animation, secondaryAnimation) {
         return SafeArea(child: Builder(builder: builder));
       },
-      transitionsBuilder: (context, animation, secondaryAnimation, child) {
-        final curved = CurvedAnimation(
-          parent: animation,
-          curve: Curves.easeOutBack,
-          reverseCurve: Curves.easeInCubic,
-        );
+      transitionBuilder: (context, animation, secondaryAnimation, child) {
+        if (reduceMotion) return child;
+        final curved = animation.drive(CurveTween(curve: Curves.easeOutCubic));
         return FadeTransition(
           opacity: animation.drive(CurveTween(curve: Curves.easeOutCubic)),
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: const Offset(0, 0.025),
-              end: Offset.zero,
-            ).animate(curved),
-            child: ScaleTransition(
-              scale: Tween<double>(begin: 0.92, end: 1).animate(curved),
-              child: child,
-            ),
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.97, end: 1).animate(curved),
+            child: child,
           ),
         );
       },

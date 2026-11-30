@@ -9,10 +9,12 @@ class TopNavigation extends StatelessWidget {
     super.key,
     required this.selectedIndex,
     required this.onSelected,
+    required this.onClose,
   });
 
   final int selectedIndex;
   final ValueChanged<int> onSelected;
+  final VoidCallback onClose;
 
   static const _mainItems = ['清理', '应用迁移', '微信专清', '系统信息'];
   static const _utilityItems = [
@@ -93,7 +95,7 @@ class TopNavigation extends StatelessWidget {
             WindowCaptionButton(
               icon: Icons.close,
               color: textColor,
-              onPressed: WindowController.close,
+              onPressed: onClose,
             ),
           ],
         ),
@@ -219,7 +221,9 @@ class _TopNavTapTarget extends StatelessWidget {
             Positioned(
               bottom: 0,
               child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
                 height: 3,
                 width: selected ? 72 : 0,
                 color: AppColors.primary,

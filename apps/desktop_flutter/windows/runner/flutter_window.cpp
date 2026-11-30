@@ -15,6 +15,8 @@ constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kTrayOpenCommand = 40001;
 constexpr UINT kTrayHideCommand = 40002;
 constexpr UINT kTrayExitCommand = 40003;
+constexpr UINT kRequestExit = WM_APP + 5;
+constexpr UINT kConfirmedClose = WM_APP + 6;
 const UINT kTaskbarCreatedMessage = RegisterWindowMessage(L"TaskbarCreated");
 
 HICON LoadTrayIcon() {
@@ -73,8 +75,7 @@ void ShowTrayMenu(HWND hwnd) {
   } else if (command == kTrayHideCommand) {
     ShowWindow(hwnd, SW_HIDE);
   } else if (command == kTrayExitCommand) {
-    RemoveTrayIcon(hwnd);
-    DestroyWindow(hwnd);
+    PostMessage(hwnd, kRequestExit, 0, 0);
   }
 }
 
@@ -128,8 +129,12 @@ bool FlutterWindow::OnCreate() {
           return;
         }
         if (call.method_name() == "close") {
-          RemoveTrayIcon(hwnd);
-          DestroyWindow(hwnd);
+          result->Success();
+          PostMessage(hwnd, kConfirmedClose, 0, 0);
+          return;
+        }
+        if (call.method_name() == "hideToTray") {
+          ShowWindow(hwnd, SW_HIDE);
           result->Success();
           return;
         }
@@ -186,9 +191,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       return 0;
     }
 
+    case kConfirmedClose:
+      RemoveTrayIcon(hwnd);
+      DestroyWindow(hwnd);
+      return 0;
+    case kRequestExit:
     case WM_CLOSE:
-      // Closing the app is a real exit; remove the notification icon before
-      // destroying the HWND so Windows does not leave a stale tray entry.
+      // 统一由 Flutter 检查当前任务，避免托盘退出或 Alt+F4 打断文件操作。
+      if (window_channel_) {
+        window_channel_->InvokeMethod(
+            message == kRequestExit ? "requestExit" : "requestClose", nullptr);
+        return 0;
+      }
       RemoveTrayIcon(hwnd);
       DestroyWindow(hwnd);
       return 0;

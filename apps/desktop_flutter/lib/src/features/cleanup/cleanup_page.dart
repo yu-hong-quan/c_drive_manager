@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../../platform/desktop_task.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/ui_assets.dart';
 import '../../widgets/animated_app_dialog.dart';
 import '../../widgets/app_card.dart';
+import '../../widgets/privacy_path.dart';
 import '../../widgets/task_progress_overlay.dart';
 import '../../widgets/task_result_dialog.dart';
 import '../settings/settings_service.dart';
@@ -25,11 +27,10 @@ class _CleanupPageState extends State<CleanupPage> {
   bool _scanning = false;
   bool _cleaning = false;
   bool _cancelRequested = false;
-  double _scanProgress = 0;
-  double _cleanProgress = 0;
-  int _cleanedBytes = 0;
   String? _activeRuleId;
   CleanupExecutionResult? _lastClean;
+  String? _message;
+  late bool _engineAvailable;
   AppSettings _settings = AppSettings.defaults();
 
   Iterable<CleanupFileItem> get _selectedFiles => _results.expand(
@@ -44,7 +45,13 @@ class _CleanupPageState extends State<CleanupPage> {
     _selectedFiles,
   ).fold(0, (sum, item) => sum + item.bytes);
 
-  int get _selectedCount => _selectedKeys.length;
+  int get _selectedCount => _dedupeFilesByPath(_selectedFiles).length;
+
+  @override
+  void initState() {
+    super.initState();
+    _engineAvailable = _service.canClean;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -63,11 +70,20 @@ class _CleanupPageState extends State<CleanupPage> {
                 scanned: _results.isNotEmpty,
                 totalBytes: _totalBytes,
                 selectedBytes: _selectedBytes,
-                scanProgress: _scanProgress,
+                selectedCount: _selectedCount,
                 onScan: _startScan,
+                cancelling: _cancelRequested,
                 onCancel: _requestCancel,
-                onClean: _confirmAndClean,
+                onClean: _engineAvailable ? _confirmAndClean : null,
               ),
+              if (!_engineAvailable) ...[
+                const SizedBox(height: 12),
+                const Text('原生清理引擎未加载。可预览临时文件，清理需要完整的 Windows 构建产物。'),
+              ],
+              if (_message != null) ...[
+                const SizedBox(height: 12),
+                Text(_message!),
+              ],
               const SizedBox(height: 24),
               LayoutBuilder(
                 builder: (context, constraints) {
@@ -109,8 +125,11 @@ class _CleanupPageState extends State<CleanupPage> {
           if (_cleaning)
             TaskProgressOverlay(
               title: '正在清理',
-              subtitle: '已释放 ${formatBytes(_cleanedBytes)}，锁定文件会自动跳过',
-              progress: _cleanProgress,
+              subtitle: _cancelRequested
+                  ? '正在完成当前文件，然后停止。'
+                  : '锁定文件会自动跳过，可恢复项进入隔离区。',
+              onCancel: _requestCancel,
+              cancelling: _cancelRequested,
               icon: Icons.cleaning_services_outlined,
             ),
         ],
@@ -118,48 +137,63 @@ class _CleanupPageState extends State<CleanupPage> {
     );
   }
 
-  Future<void> _startScan() async {
-    setState(() {
-      _scanning = true;
-      _cleaning = false;
-      _cancelRequested = false;
-      _activeRuleId = null;
-      _lastClean = null;
-      _scanProgress = 0;
-    });
+  Future<void> _startScan() => DesktopTask.run(() async {
+    try {
+      setState(() {
+        _scanning = true;
+        _engineAvailable = _service.canClean;
+        _cleaning = false;
+        _cancelRequested = false;
+        _activeRuleId = null;
+        _lastClean = null;
+        _message = null;
+      });
 
-    _settings = await _settingsService.load();
-    final results = await _service.scan(
-      settings: _settings,
-      shouldCancel: () => _cancelRequested,
-      onRuleStarted: (ruleId) {
-        if (mounted) setState(() => _activeRuleId = ruleId);
-      },
-      onProgress: (progress) {
-        if (mounted) {
-          setState(() => _scanProgress = progress.clamp(0.0, 1.0).toDouble());
-        }
-      },
-    );
+      _settings = await _settingsService.load();
+      final results = await _service.scan(
+        settings: _settings,
+        shouldCancel: () => _cancelRequested,
+        onRuleStarted: (ruleId) {
+          if (mounted) setState(() => _activeRuleId = ruleId);
+        },
+      );
 
-    if (!mounted) return;
-    setState(() {
-      _results = results;
-      _selectedKeys
-        ..clear()
-        ..addAll(
-          results
-              .where((item) => item.rule.defaultSelected)
-              .expand(
-                (item) =>
-                    item.files.map((file) => _selectionKey(item.rule.id, file)),
-              ),
-        );
-      _scanning = false;
-      _activeRuleId = null;
-      _scanProgress = 1;
-    });
-  }
+      if (!mounted) return;
+      if (_cancelRequested) {
+        setState(() {
+          _scanning = false;
+          _activeRuleId = null;
+          _cancelRequested = false;
+          _message = '扫描已取消，保留上一次扫描结果。';
+        });
+        return;
+      }
+      setState(() {
+        _results = results;
+        _selectedKeys
+          ..clear()
+          ..addAll(
+            results
+                .where((item) => item.rule.defaultSelected)
+                .expand(
+                  (item) => item.files.map(
+                    (file) => _selectionKey(item.rule.id, file),
+                  ),
+                ),
+          );
+        _scanning = false;
+        _activeRuleId = null;
+      });
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _scanning = false;
+          _activeRuleId = null;
+          _message = '扫描失败，请重试。';
+        });
+      }
+    }
+  });
 
   void _requestCancel() {
     setState(() => _cancelRequested = true);
@@ -197,113 +231,116 @@ class _CleanupPageState extends State<CleanupPage> {
     });
   }
 
-  Future<void> _confirmAndClean() async {
-    final selected = _dedupeFilesByPath(_selectedFiles);
-    if (selected.isEmpty || _cleaning || _scanning) return;
+  Future<void> _confirmAndClean() => DesktopTask.run(() async {
+    try {
+      final selected = _dedupeFilesByPath(_selectedFiles);
+      if (selected.isEmpty || _cleaning || _scanning) return;
 
-    final selectedCategoryIds = _results
-        .where(
-          (category) => category.files.any(
-            (file) =>
-                _selectedKeys.contains(_selectionKey(category.rule.id, file)),
-          ),
-        )
-        .map((category) => category.rule.id)
-        .toSet();
-    final hasCaution = _results.any(
-      (category) =>
-          selectedCategoryIds.contains(category.rule.id) &&
-          category.rule.risk != CleanupRisk.safe,
-    );
-    final confirmed = await showAnimatedAppDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(hasCaution ? '确认清理谨慎项目' : '确认开始清理'),
-        content: Text(
-          '将清理 ${formatBytes(_selectedBytes)}，共 $_selectedCount 个文件。'
-          '${hasCaution ? '\n\n已选择回收站等谨慎项目，可恢复项会先移入隔离区。' : '\n\n可恢复项进入隔离区；临时文件与缓存将直接删除。'}',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('开始清理'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    setState(() {
-      _cleaning = true;
-      _cancelRequested = false;
-      _lastClean = null;
-      _cleanProgress = 0;
-      _cleanedBytes = 0;
-    });
-
-    _settings = await _settingsService.load();
-    final result = await _service.cleanSelected(
-      categories: _results,
-      selectedKeys: _selectedKeys,
-      settings: _settings,
-      shouldCancel: () => _cancelRequested,
-      onProgress: (progress, processedBytes) {
-        if (!mounted) return;
-        setState(() {
-          _cleanProgress = progress.clamp(0.0, 1.0).toDouble();
-          _cleanedBytes = processedBytes;
-        });
-      },
-    );
-    _cancelRequested = false;
-
-    if (result.isSpaceInsufficient) {
-      if (!mounted) return;
-      setState(() => _cleaning = false);
-      await showTaskResultDialog(
-        context: context,
-        kind: TaskResultKind.failure,
-        title: '清理失败',
-        message: '隔离盘空间不足，已停止清理且未永久删除。',
-        details: const ['错误码：QUARANTINE_SPACE_INSUFFICIENT'],
+      final selectedCategoryIds = _results
+          .where(
+            (category) => category.files.any(
+              (file) =>
+                  _selectedKeys.contains(_selectionKey(category.rule.id, file)),
+            ),
+          )
+          .map((category) => category.rule.id)
+          .toSet();
+      final hasCaution = _results.any(
+        (category) =>
+            selectedCategoryIds.contains(category.rule.id) &&
+            category.rule.risk != CleanupRisk.safe,
       );
-      return;
-    }
+      final confirmed = await showAnimatedAppDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(hasCaution ? '确认清理谨慎项目' : '确认开始清理'),
+          content: Text(
+            '将清理 ${formatBytes(_selectedBytes)}，共 $_selectedCount 个文件。'
+            '${hasCaution ? '\n\n已选择回收站等谨慎项目，可恢复项会先移入隔离区。' : '\n\n可恢复项进入隔离区；临时文件与缓存将直接删除。'}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('开始清理'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
 
-    final refreshed = await _service.scan(settings: _settings);
+      setState(() {
+        _cleaning = true;
+        _cancelRequested = false;
+        _lastClean = null;
+        _message = null;
+      });
 
-    if (!mounted) return;
-    setState(() {
-      _lastClean = result;
-      _results = refreshed;
-      _selectedKeys
-        ..clear()
-        ..addAll(
-          refreshed
-              .where((item) => item.rule.defaultSelected)
-              .expand(
-                (item) =>
-                    item.files.map((file) => _selectionKey(item.rule.id, file)),
-              ),
+      _settings = await _settingsService.load();
+      final result = await _service.cleanSelected(
+        categories: _results,
+        selectedKeys: _selectedKeys,
+        settings: _settings,
+        shouldCancel: () => _cancelRequested,
+      );
+      _cancelRequested = false;
+
+      if (result.isSpaceInsufficient ||
+          result.errorCode == 'ENGINE_UNAVAILABLE') {
+        if (!mounted) return;
+        setState(() => _cleaning = false);
+        await showTaskResultDialog(
+          context: context,
+          kind: TaskResultKind.failure,
+          title: '清理失败',
+          message: result.isSpaceInsufficient
+              ? '隔离盘空间不足，请更换位置或减少所选文件。'
+              : '无法加载原生清理引擎，请检查安装。',
         );
-      _expandedIds.clear();
-      _cleaning = false;
-      _cleanProgress = 1;
-    });
-    await _showCleanResult(result);
-  }
+        return;
+      }
+
+      final refreshed = await _service.scan(settings: _settings);
+
+      if (!mounted) return;
+      setState(() {
+        _lastClean = result;
+        _results = refreshed;
+        _selectedKeys
+          ..clear()
+          ..addAll(
+            refreshed
+                .where((item) => item.rule.defaultSelected)
+                .expand(
+                  (item) => item.files.map(
+                    (file) => _selectionKey(item.rule.id, file),
+                  ),
+                ),
+          );
+        _expandedIds.clear();
+        _cleaning = false;
+      });
+      await _showCleanResult(result);
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _cleaning = false;
+          _message = '清理遇到错误，请重新扫描确认剩余文件。';
+        });
+      }
+    }
+  });
 
   Future<void> _showCleanResult(CleanupExecutionResult result) async {
     final processed = result.deletedFiles + result.quarantinedFiles;
     final kind = processed <= 0 && result.failedFiles > 0
         ? TaskResultKind.failure
         : (result.failedFiles > 0 || result.skippedFiles > 0
-            ? TaskResultKind.partial
-            : TaskResultKind.success);
+              ? TaskResultKind.partial
+              : TaskResultKind.success);
     final title = switch (kind) {
       TaskResultKind.success => '清理成功',
       TaskResultKind.partial => '清理完成（部分未处理）',
@@ -312,7 +349,7 @@ class _CleanupPageState extends State<CleanupPage> {
     await showTaskResultDialog(
       context: context,
       kind: kind,
-      title: title,
+      title: result.errorCode == 'CANCELLED' ? '清理已取消' : title,
       message: '共释放 ${formatBytes(result.releasedBytes)}。',
       details: [
         '直接删除 ${result.deletedFiles} 个文件',
@@ -364,7 +401,8 @@ class DiskSummary extends StatelessWidget {
     required this.scanned,
     required this.totalBytes,
     required this.selectedBytes,
-    required this.scanProgress,
+    required this.cancelling,
+    required this.selectedCount,
     required this.onScan,
     required this.onCancel,
     required this.onClean,
@@ -375,10 +413,11 @@ class DiskSummary extends StatelessWidget {
   final bool scanned;
   final int totalBytes;
   final int selectedBytes;
-  final double scanProgress;
+  final bool cancelling;
+  final int selectedCount;
   final VoidCallback onScan;
   final VoidCallback onCancel;
-  final VoidCallback onClean;
+  final VoidCallback? onClean;
 
   @override
   Widget build(BuildContext context) {
@@ -401,7 +440,7 @@ class DiskSummary extends StatelessWidget {
                 const SizedBox(height: 16),
                 ScanProgressStrip(
                   busy: busy,
-                  progress: scanProgress,
+
                   selectedBytes: selectedBytes,
                   totalBytes: totalBytes,
                 ),
@@ -420,9 +459,15 @@ class DiskSummary extends StatelessWidget {
             width: 190,
             height: 56,
             child: OutlinedButton.icon(
-              onPressed: busy ? onCancel : onScan,
+              onPressed: scanning
+                  ? (cancelling ? null : onCancel)
+                  : (cleaning ? null : onScan),
               icon: Icon(busy ? Icons.stop_rounded : Icons.refresh_rounded),
-              label: Text(busy ? '取消' : (scanned ? '重新扫描' : '开始扫描')),
+              label: Text(
+                scanning
+                    ? (cancelling ? '正在停止…' : '取消扫描')
+                    : (scanned ? '重新扫描' : '开始扫描'),
+              ),
             ),
           ),
           const SizedBox(width: 14),
@@ -430,7 +475,7 @@ class DiskSummary extends StatelessWidget {
             width: 190,
             height: 56,
             child: FilledButton.icon(
-              onPressed: scanned && !busy && selectedBytes > 0 ? onClean : null,
+              onPressed: scanned && !busy && selectedCount > 0 ? onClean : null,
               icon: const Icon(Icons.cleaning_services_outlined),
               label: const Text('清理所选'),
             ),
@@ -445,13 +490,13 @@ class ScanProgressStrip extends StatelessWidget {
   const ScanProgressStrip({
     super.key,
     required this.busy,
-    required this.progress,
+
     required this.selectedBytes,
     required this.totalBytes,
   });
 
   final bool busy;
-  final double progress;
+
   final int selectedBytes;
   final int totalBytes;
 
@@ -459,21 +504,15 @@ class ScanProgressStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
-      child: SizedBox(
-        height: 10,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            const ColoredBox(color: AppColors.border),
-            FractionallySizedBox(
-              alignment: Alignment.centerLeft,
-              widthFactor: busy
-                  ? progress.clamp(0.02, 1.0).toDouble()
-                  : (totalBytes == 0 ? 0 : selectedBytes / totalBytes),
-              child: const ColoredBox(color: AppColors.primary),
-            ),
-          ],
-        ),
+      child: LinearProgressIndicator(
+        value: busy && !MediaQuery.disableAnimationsOf(context)
+            ? null
+            : (totalBytes == 0
+                  ? 0
+                  : (selectedBytes / totalBytes).clamp(0.0, 1.0)),
+        minHeight: 10,
+        backgroundColor: AppColors.border,
+        color: AppColors.primary,
       ),
     );
   }
@@ -713,7 +752,9 @@ class CleanupCategoryTile extends StatelessWidget {
             crossFadeState: expanded
                 ? CrossFadeState.showSecond
                 : CrossFadeState.showFirst,
-            duration: const Duration(milliseconds: 180),
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 180),
           ),
         ],
       ),
@@ -866,9 +907,8 @@ class _CleanupFileListState extends State<CleanupFileList> {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            Text(
+                            PrivacyPath(
                               file.path,
-                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(color: AppColors.muted),
                             ),
                           ],

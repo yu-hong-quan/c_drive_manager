@@ -135,7 +135,10 @@ class QuarantineService {
 
   Future<Directory> resolveRoot() async {
     if (NativeBridge.isAvailable) {
-      final raw = NativeBridge.instance.call('quarantine.resolve_root', _baseRequest);
+      final raw = await NativeBridge.callAsync(
+        'quarantine.resolve_root',
+        _baseRequest,
+      );
       return Directory(raw['path']?.toString() ?? '');
     }
     return _resolveRootDart();
@@ -143,9 +146,14 @@ class QuarantineService {
 
   Future<List<QuarantineItem>> listItems() async {
     if (NativeBridge.isAvailable) {
-      final raw = NativeBridge.instance.call('quarantine.list', _baseRequest) as List<dynamic>;
+      final raw =
+          (await NativeBridge.callAsync('quarantine.list', _baseRequest))
+              as List<dynamic>;
       return raw
-          .map((item) => QuarantineItem.fromJson(Map<String, dynamic>.from(item as Map)))
+          .map(
+            (item) =>
+                QuarantineItem.fromJson(Map<String, dynamic>.from(item as Map)),
+          )
           .toList();
     }
     return _loadIndexDart();
@@ -159,7 +167,7 @@ class QuarantineService {
     final list = candidates.toList();
     if (NativeBridge.isAvailable) {
       onProgress?.call(0.05, 0);
-      final raw = NativeBridge.instance.call('quarantine.move', {
+      final raw = await NativeBridge.callAsync('quarantine.move', {
         ..._baseRequest,
         'candidates': [
           for (final item in list)
@@ -168,16 +176,19 @@ class QuarantineService {
               'bytes': item.bytes,
               'source': item.source,
               'category': item.category,
-              if (item.retentionDays != null) 'retentionDays': item.retentionDays,
+              if (item.retentionDays != null)
+                'retentionDays': item.retentionDays,
             },
         ],
       });
       final movedBytes = (raw['movedBytes'] as num?)?.toInt() ?? 0;
       onProgress?.call(1, movedBytes);
-      final items =
-          (raw['items'] as List? ?? const [])
-              .map((item) => QuarantineItem.fromJson(Map<String, dynamic>.from(item as Map)))
-              .toList();
+      final items = (raw['items'] as List? ?? const [])
+          .map(
+            (item) =>
+                QuarantineItem.fromJson(Map<String, dynamic>.from(item as Map)),
+          )
+          .toList();
       return QuarantineMoveResult(
         movedBytes: movedBytes,
         movedFiles: (raw['movedFiles'] as num?)?.toInt() ?? 0,
@@ -204,10 +215,10 @@ class QuarantineService {
     void Function(double progress)? onProgress,
   }) async {
     if (!NativeBridge.isAvailable) {
-      return const QuarantineActionResult(successCount: 0, failedCount: 0, bytes: 0);
+      throw StateError('无法加载隔离引擎');
     }
     onProgress?.call(0.05);
-    final raw = NativeBridge.instance.call('quarantine.restore', {
+    final raw = await NativeBridge.callAsync('quarantine.restore', {
       ..._baseRequest,
       'ids': [for (final item in items) item.id],
     });
@@ -225,10 +236,10 @@ class QuarantineService {
     void Function(double progress)? onProgress,
   }) async {
     if (!NativeBridge.isAvailable) {
-      return const QuarantineActionResult(successCount: 0, failedCount: 0, bytes: 0);
+      throw StateError('无法加载隔离引擎');
     }
     onProgress?.call(0.05);
-    final raw = NativeBridge.instance.call('quarantine.purge', {
+    final raw = await NativeBridge.callAsync('quarantine.purge', {
       ..._baseRequest,
       'ids': [for (final item in items) item.id],
     });
@@ -242,9 +253,12 @@ class QuarantineService {
 
   Future<QuarantineActionResult> purgeExpired({DateTime? now}) async {
     if (!NativeBridge.isAvailable) {
-      return const QuarantineActionResult(successCount: 0, failedCount: 0, bytes: 0);
+      throw StateError('无法加载隔离引擎');
     }
-    final raw = NativeBridge.instance.call('quarantine.purge_expired', _baseRequest);
+    final raw = await NativeBridge.callAsync(
+      'quarantine.purge_expired',
+      _baseRequest,
+    );
     return QuarantineActionResult(
       successCount: (raw['successCount'] as num?)?.toInt() ?? 0,
       failedCount: (raw['failedCount'] as num?)?.toInt() ?? 0,
@@ -254,7 +268,7 @@ class QuarantineService {
 
   Future<void> openQuarantineFolder() async {
     if (NativeBridge.isAvailable) {
-      NativeBridge.instance.call('quarantine.open_folder', _baseRequest);
+      await NativeBridge.callAsync('quarantine.open_folder', _baseRequest);
       return;
     }
     final root = await resolveRoot();
@@ -282,12 +296,15 @@ class QuarantineService {
     final file = File('$appData\\CDriveManager\\quarantine_index.json');
     if (!await file.exists()) return const [];
     try {
-      final json = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      final json =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
       final raw = json['items'];
       if (raw is! List) return const [];
       return raw
           .whereType<Map>()
-          .map((item) => QuarantineItem.fromJson(Map<String, dynamic>.from(item)))
+          .map(
+            (item) => QuarantineItem.fromJson(Map<String, dynamic>.from(item)),
+          )
           .toList();
     } on Object {
       return const [];

@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
@@ -53,6 +55,47 @@ class NativeBridge {
 
   static NativeBridge? _instance;
   static String? _loadError;
+  static int _nextScanId = 0;
+
+  /// 在工作 isolate 中执行同步 FFI，避免扫描、复制和 JSON 解码阻塞界面。
+  static Future<dynamic> callAsync(
+    String method, [
+    Map<String, dynamic>? request,
+  ]) => Isolate.run(() => instance.call(method, request));
+
+  /// Rust 在文件边界响应取消，任务结束后释放状态标记。
+  static Future<dynamic> runCancellable(
+    String method,
+    Map<String, dynamic> request,
+    bool Function()? shouldCancel,
+  ) async {
+    if (shouldCancel == null) return callAsync(method, request);
+    final scan = {'scanId': ++_nextScanId};
+    try {
+      instance.call('scan.register', scan);
+    } on NativeApiException catch (error) {
+      // 兼容尚未更换 DLL 的安装，界面仍可取消采用扫描结果。
+      if (error.code != 'UNKNOWN_METHOD') rethrow;
+      return callAsync(method, request);
+    }
+    Timer? timer;
+    void checkCancellation() {
+      if (!shouldCancel()) return;
+      timer?.cancel();
+      instance.call('scan.cancel', scan);
+    }
+
+    try {
+      timer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+        checkCancellation();
+      });
+      checkCancellation();
+      return await callAsync(method, {...request, ...scan});
+    } finally {
+      timer?.cancel();
+      instance.call('scan.release', scan);
+    }
+  }
 
   /// 是否已成功加载原生引擎。
   static bool get isAvailable {
@@ -77,12 +120,13 @@ class NativeBridge {
   static NativeBridge _open() {
     try {
       final lib = DynamicLibrary.open(_resolveLibraryPath());
-      final call = lib
-          .lookupFunction<_CdmCallNative, _CdmCallDart>('cdm_call');
-      final free = lib
-          .lookupFunction<_CdmFreeNative, _CdmFreeDart>('cdm_free_string');
-      final version = lib
-          .lookupFunction<_CdmVersionNative, _CdmVersionDart>('cdm_version');
+      final call = lib.lookupFunction<_CdmCallNative, _CdmCallDart>('cdm_call');
+      final free = lib.lookupFunction<_CdmFreeNative, _CdmFreeDart>(
+        'cdm_free_string',
+      );
+      final version = lib.lookupFunction<_CdmVersionNative, _CdmVersionDart>(
+        'cdm_version',
+      );
       return NativeBridge._(call, free, version);
     } on Object catch (error) {
       _loadError = '$error';
@@ -103,7 +147,9 @@ class NativeBridge {
   /// 调用 Rust 方法；失败时抛出 [NativeApiException]。
   dynamic call(String method, [Map<String, dynamic>? request]) {
     final methodPtr = method.toNativeUtf8();
-    final requestPtr = jsonEncode(request ?? const <String, dynamic>{}).toNativeUtf8();
+    final requestPtr = jsonEncode(
+      request ?? const <String, dynamic>{},
+    ).toNativeUtf8();
     Pointer<Utf8> responsePtr = nullptr;
     try {
       responsePtr = _call(methodPtr, requestPtr);

@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../../platform/desktop_task.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/ui_assets.dart';
 import '../../widgets/animated_app_dialog.dart';
 import '../../widgets/app_card.dart';
+import '../../widgets/privacy_path.dart';
 import '../../widgets/task_progress_overlay.dart';
 import '../../widgets/task_result_dialog.dart';
 import '../settings/settings_service.dart';
@@ -26,7 +28,6 @@ class _QuarantinePageState extends State<QuarantinePage> {
   String _rootPath = '';
   bool _loading = true;
   bool _busy = false;
-  double _busyProgress = 0;
   String _busyTitle = '正在处理隔离项';
   String _busySubtitle = '请稍候...';
   String? _message;
@@ -41,12 +42,12 @@ class _QuarantinePageState extends State<QuarantinePage> {
   Widget build(BuildContext context) {
     final now = DateTime.now();
     final totalBytes = _items.fold<int>(0, (sum, item) => sum + item.bytes);
-    final expiredCount =
-        _items
-            .where((item) => item.statusAt(now) == QuarantineStatus.expired)
-            .length;
-    final selected =
-        _items.where((item) => _selectedIds.contains(item.id)).toList();
+    final expiredCount = _items
+        .where((item) => item.statusAt(now) == QuarantineStatus.expired)
+        .length;
+    final selected = _items
+        .where((item) => _selectedIds.contains(item.id))
+        .toList();
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 1386),
@@ -76,18 +77,23 @@ class _QuarantinePageState extends State<QuarantinePage> {
                 itemCount: _items.length,
                 expiredCount: expiredCount,
                 rootPath: _rootPath,
-                busy: _busy,
+                busy: _busy || _loading,
                 onRefresh: _reload,
                 onOpenFolder: _openFolder,
                 onPurgeExpired: expiredCount > 0 ? _purgeExpired : null,
-                onRestoreSelected: selected.isNotEmpty ? _restoreSelected : null,
+                onRestoreSelected: selected.isNotEmpty
+                    ? _restoreSelected
+                    : null,
                 onPurgeSelected: selected.isNotEmpty ? _purgeSelected : null,
               ),
               const SizedBox(height: 22),
               if (_message != null) ...[
                 Text(
                   _message!,
-                  style: const TextStyle(color: AppColors.primary, fontSize: 15),
+                  style: const TextStyle(
+                    color: AppColors.primary,
+                    fontSize: 15,
+                  ),
                 ),
                 const SizedBox(height: 12),
               ],
@@ -105,7 +111,6 @@ class _QuarantinePageState extends State<QuarantinePage> {
             TaskProgressOverlay(
               title: _busyTitle,
               subtitle: _busySubtitle,
-              progress: _busyProgress,
               icon: Icons.security_outlined,
             ),
         ],
@@ -113,25 +118,37 @@ class _QuarantinePageState extends State<QuarantinePage> {
     );
   }
 
-  Future<void> _reload() async {
+  Future<void> _reload({bool keepMessage = false}) async {
     setState(() {
       _loading = true;
-      _message = null;
+      if (!keepMessage) _message = null;
     });
-    final settings = await _settingsService.load();
-    _service = QuarantineService(
-      defaultRetentionDays: settings.quarantineDays,
-      configuredRoot: settings.quarantinePath,
-    );
-    final root = await _service.resolveRoot();
-    final items = await _service.listItems();
-    if (!mounted) return;
-    setState(() {
-      _rootPath = root.path;
-      _items = items;
-      _selectedIds.removeWhere((id) => items.every((item) => item.id != id));
-      _loading = false;
-    });
+    try {
+      final settings = await _settingsService.load();
+      _service = QuarantineService(
+        defaultRetentionDays: settings.quarantineDays,
+        configuredRoot: settings.quarantinePath,
+      );
+      final root = await _service.resolveRoot();
+      final items = await _service.listItems();
+      if (!mounted) return;
+      final ids = items.map((item) => item.id).toSet();
+      setState(() {
+        _rootPath = root.path;
+        _items = items;
+        _selectedIds.retainAll(ids);
+      });
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _items = const [];
+          _selectedIds.clear();
+          _message = '无法读取隔离记录，请检查磁盘连接和隔离索引后刷新。';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   void _toggleItem(QuarantineItem item) {
@@ -151,171 +168,193 @@ class _QuarantinePageState extends State<QuarantinePage> {
   }
 
   Future<void> _openFolder() async {
-    await _service.openQuarantineFolder();
+    try {
+      await _service.openQuarantineFolder();
+    } on Object {
+      if (mounted) setState(() => _message = '无法打开隔离目录，请检查磁盘连接。');
+    }
   }
 
-  Future<void> _restoreSelected() async {
-    final selected =
-        _items.where((item) => _selectedIds.contains(item.id)).toList();
-    if (selected.isEmpty || _busy) return;
+  Future<void> _restoreSelected() => DesktopTask.run(() async {
+    try {
+      final selected = _items
+          .where((item) => _selectedIds.contains(item.id))
+          .toList();
+      if (selected.isEmpty || _busy) return;
 
-    final confirmed = await showAnimatedAppDialog<bool>(
-      context: context,
-      builder:
-          (context) => AlertDialog(
-            title: const Text('确认恢复'),
-            content: Text(
-              '将把 ${selected.length} 个文件恢复到原路径。'
-              '若原路径已存在同名文件，将跳过以避免覆盖。',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('开始恢复'),
-              ),
-            ],
+      final confirmed = await showAnimatedAppDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('确认恢复'),
+          content: Text(
+            '将把 ${selected.length} 个文件恢复到原路径。'
+            '若原路径已存在同名文件，将跳过以避免覆盖。',
           ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    setState(() {
-      _busy = true;
-      _busyProgress = 0.08;
-      _busyTitle = '正在恢复文件';
-      _busySubtitle = '正在写回原路径，已有同名文件会跳过';
-    });
-    final result = await _service.restoreItems(selected);
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _busyProgress = 1;
-      _message =
-          '已恢复 ${result.successCount} 项（${formatQuarantineBytes(result.bytes)}）'
-          '${result.failedCount > 0 ? '，失败 ${result.failedCount} 项' : ''}';
-    });
-    await _reload();
-    if (!mounted) return;
-    await _showActionResult(
-      successCount: result.successCount,
-      failedCount: result.failedCount,
-      bytes: result.bytes,
-      successTitle: '恢复成功',
-      partialTitle: '恢复完成（部分失败）',
-      failureTitle: '恢复失败',
-      actionVerb: '恢复',
-    );
-  }
-
-  Future<void> _purgeSelected() async {
-    final selected =
-        _items.where((item) => _selectedIds.contains(item.id)).toList();
-    if (selected.isEmpty || _busy) return;
-
-    final confirmed = await showAnimatedAppDialog<bool>(
-      context: context,
-      builder:
-          (context) => AlertDialog(
-            title: const Text('确认永久删除'),
-            content: Text(
-              '将永久删除选中的 ${selected.length} 个隔离项，'
-              '共 ${formatQuarantineBytes(selected.fold<int>(0, (s, i) => s + i.bytes))}。'
-              '\n此操作不可恢复。',
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('永久删除'),
-              ),
-            ],
-          ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    setState(() {
-      _busy = true;
-      _busyProgress = 0.08;
-      _busyTitle = '正在永久删除';
-      _busySubtitle = '正在清空所选隔离项';
-    });
-    final result = await _service.purgeItems(selected);
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _busyProgress = 1;
-      _message =
-          '已清空 ${result.successCount} 项（${formatQuarantineBytes(result.bytes)}）';
-    });
-    await _reload();
-    if (!mounted) return;
-    await _showActionResult(
-      successCount: result.successCount,
-      failedCount: result.failedCount,
-      bytes: result.bytes,
-      successTitle: '删除成功',
-      partialTitle: '删除完成（部分失败）',
-      failureTitle: '删除失败',
-      actionVerb: '删除',
-    );
-  }
-
-  Future<void> _purgeExpired() async {
-    if (_busy) return;
-    final confirmed = await showAnimatedAppDialog<bool>(
-      context: context,
-      builder:
-          (context) => AlertDialog(
-            title: const Text('清空到期项'),
-            content: const Text(
-              '仅永久删除已到期且索引完整的隔离文件，未到期项目会保留。',
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('开始恢复'),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('清空到期'),
-              ),
-            ],
-          ),
-    );
-    if (confirmed != true || !mounted) return;
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
 
-    setState(() {
-      _busy = true;
-      _busyProgress = 0.08;
-      _busyTitle = '正在清理到期项';
-      _busySubtitle = '仅处理已到期且索引完整的隔离文件';
-    });
-    final result = await _service.purgeExpired();
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _busyProgress = 1;
-      _message =
-          '已清理到期 ${result.successCount} 项（${formatQuarantineBytes(result.bytes)}）';
-    });
-    await _reload();
-    if (!mounted) return;
-    await _showActionResult(
-      successCount: result.successCount,
-      failedCount: result.failedCount,
-      bytes: result.bytes,
-      successTitle: '到期清理成功',
-      partialTitle: '到期清理完成（部分失败）',
-      failureTitle: '到期清理失败',
-      actionVerb: '清理',
-    );
-  }
+      setState(() {
+        _busy = true;
+        _busyTitle = '正在恢复文件';
+        _busySubtitle = '正在写回原路径，已有同名文件会跳过';
+      });
+      final result = await _service.restoreItems(selected);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _message =
+            '已恢复 ${result.successCount} 项（${formatQuarantineBytes(result.bytes)}）'
+            '${result.failedCount > 0 ? '，失败 ${result.failedCount} 项' : ''}';
+      });
+      await _reload(keepMessage: true);
+      if (!mounted) return;
+      await _showActionResult(
+        successCount: result.successCount,
+        failedCount: result.failedCount,
+        bytes: result.bytes,
+        successTitle: '恢复成功',
+        partialTitle: '恢复完成（部分失败）',
+        failureTitle: '恢复失败',
+        actionVerb: '恢复',
+      );
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _message = '恢复失败，请检查原路径权限及磁盘连接。';
+        });
+      }
+    }
+  });
+
+  Future<void> _purgeSelected() => DesktopTask.run(() async {
+    try {
+      final selected = _items
+          .where((item) => _selectedIds.contains(item.id))
+          .toList();
+      if (selected.isEmpty || _busy) return;
+
+      final confirmed = await showAnimatedAppDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('确认永久删除'),
+          content: Text(
+            '将永久删除选中的 ${selected.length} 个隔离项，'
+            '共 ${formatQuarantineBytes(selected.fold<int>(0, (s, i) => s + i.bytes))}。'
+            '\n此操作不可恢复。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('永久删除'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+
+      setState(() {
+        _busy = true;
+        _busyTitle = '正在永久删除';
+        _busySubtitle = '正在清空所选隔离项';
+      });
+      final result = await _service.purgeItems(selected);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _message =
+            '已清空 ${result.successCount} 项（${formatQuarantineBytes(result.bytes)}）';
+      });
+      await _reload(keepMessage: true);
+      if (!mounted) return;
+      await _showActionResult(
+        successCount: result.successCount,
+        failedCount: result.failedCount,
+        bytes: result.bytes,
+        successTitle: '删除成功',
+        partialTitle: '删除完成（部分失败）',
+        failureTitle: '删除失败',
+        actionVerb: '删除',
+      );
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _message = '删除失败，请刷新隔离记录后重试。';
+        });
+      }
+    }
+  });
+
+  Future<void> _purgeExpired() => DesktopTask.run(() async {
+    try {
+      if (_busy) return;
+      final confirmed = await showAnimatedAppDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('清空到期项'),
+          content: const Text('仅永久删除已到期且索引完整的隔离文件，未到期项目会保留。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('清空到期'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+
+      setState(() {
+        _busy = true;
+        _busyTitle = '正在清理到期项';
+        _busySubtitle = '仅处理已到期且索引完整的隔离文件';
+      });
+      final result = await _service.purgeExpired();
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _message =
+            '已清理到期 ${result.successCount} 项（${formatQuarantineBytes(result.bytes)}）';
+      });
+      await _reload(keepMessage: true);
+      if (!mounted) return;
+      await _showActionResult(
+        successCount: result.successCount,
+        failedCount: result.failedCount,
+        bytes: result.bytes,
+        successTitle: '到期清理成功',
+        partialTitle: '到期清理完成（部分失败）',
+        failureTitle: '到期清理失败',
+        actionVerb: '清理',
+      );
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _message = '清理到期项失败，请刷新隔离记录后重试。';
+        });
+      }
+    }
+  });
 
   Future<void> _showActionResult({
     required int successCount,
@@ -339,10 +378,7 @@ class _QuarantinePageState extends State<QuarantinePage> {
       kind: kind,
       title: title,
       message: '共处理 ${formatQuarantineBytes(bytes)}。',
-      details: [
-        '成功$actionVerb $successCount 项',
-        '失败 $failedCount 项',
-      ],
+      details: ['成功$actionVerb $successCount 项', '失败 $failedCount 项'],
     );
   }
 }
@@ -430,7 +466,11 @@ class _SummaryCard extends StatelessWidget {
                   ),
                   OutlinedButton.icon(
                     onPressed: busy ? null : onOpenFolder,
-                    icon: const UiAssetIcon(asset: UiAssets.quarantineOpen, fallback: Icons.folder_open_outlined, size: 18),
+                    icon: const UiAssetIcon(
+                      asset: UiAssets.quarantineOpen,
+                      fallback: Icons.folder_open_outlined,
+                      size: 18,
+                    ),
                     label: const Text('打开目录'),
                   ),
                   OutlinedButton.icon(
@@ -478,7 +518,8 @@ class _ItemListCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final allSelected =
-        items.isNotEmpty && items.every((item) => selectedIds.contains(item.id));
+        items.isNotEmpty &&
+        items.every((item) => selectedIds.contains(item.id));
 
     return AppCard(
       padding: const EdgeInsets.fromLTRB(28, 24, 28, 18),
@@ -487,7 +528,12 @@ class _ItemListCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              const UiAssetIcon(asset: UiAssets.quarantineActive, fallback: Icons.security_outlined, color: AppColors.primary, size: 24),
+              const UiAssetIcon(
+                asset: UiAssets.quarantineActive,
+                fallback: Icons.security_outlined,
+                color: AppColors.primary,
+                size: 24,
+              ),
               const SizedBox(width: 10),
               Text('隔离记录', style: Theme.of(context).textTheme.headlineSmall),
               const Spacer(),
@@ -518,10 +564,7 @@ class _ItemListCard extends StatelessWidget {
                   SizedBox(height: 12),
                   Text(
                     '暂无隔离记录',
-                    style: TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                    ),
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                   ),
                   SizedBox(height: 6),
                   Text(
@@ -605,10 +648,8 @@ class _ItemRow extends StatelessWidget {
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(height: 4),
-                  Text(
+                  PrivacyPath(
                     item.originalPath,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: AppColors.muted,
                       fontSize: 12,
@@ -617,16 +658,10 @@ class _ItemRow extends StatelessWidget {
                 ],
               ),
             ),
-            Expanded(
-              flex: 2,
-              child: Text('${item.source} / ${item.category}'),
-            ),
+            Expanded(flex: 2, child: Text('${item.source} / ${item.category}')),
             Expanded(child: Text(formatQuarantineBytes(item.bytes))),
             Expanded(child: _StatusChip(status: status)),
-            Expanded(
-              flex: 2,
-              child: Text(_formatDate(item.expireAt)),
-            ),
+            Expanded(flex: 2, child: Text(_formatDate(item.expireAt))),
           ],
         ),
       ),

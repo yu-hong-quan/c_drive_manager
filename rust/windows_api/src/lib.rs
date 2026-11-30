@@ -5,6 +5,19 @@
 use serde::Serialize;
 use std::process::Command;
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(root_path: *const u16) -> u32;
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        available_to_caller: *mut u64,
+        total: *mut u64,
+        free: *mut u64,
+    ) -> i32;
+}
+
 /// 判断微信相关进程是否仍在运行。
 pub fn is_wechat_running() -> bool {
     for image in ["WeChat.exe", "Weixin.exe"] {
@@ -29,42 +42,50 @@ fn process_running(image: &str) -> bool {
 }
 
 /// 读取固定磁盘列表（DriveType=3）。
+#[cfg(windows)]
 pub fn list_fixed_drives() -> Vec<String> {
-    let output = Command::new("wmic")
-        .args(["logicaldisk", "where", "DriveType=3", "get", "DeviceID"])
-        .output();
-    let Ok(out) = output else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|line| line.trim().to_string())
-        .filter(|line| {
-            line.len() == 2 && line.as_bytes()[1] == b':' && line.as_bytes()[0].is_ascii_alphabetic()
+    // 新版 Windows 11 可能没有 WMIC，直接调用 Win32，避免依赖命令行组件。
+    let present = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|index| present & (1 << index) != 0)
+        .map(|index| char::from(b'A' + index))
+        .filter(|letter| {
+            let root = [*letter as u16, b':' as u16, b'\\' as u16, 0];
+            unsafe { GetDriveTypeW(root.as_ptr()) == 3 }
         })
+        .map(|letter| format!("{letter}:"))
         .collect()
 }
 
+/// 非 Windows 平台没有 Windows 盘符。
+#[cfg(not(windows))]
+pub fn list_fixed_drives() -> Vec<String> {
+    vec![]
+}
+
 /// 查询指定盘符可用字节数。
+#[cfg(windows)]
 pub fn free_bytes_on_drive(drive: &str) -> Option<u64> {
-    let drive = drive.trim_end_matches('\\');
-    let output = Command::new("wmic")
-        .args([
-            "logicaldisk",
-            "where",
-            &format!("DeviceID='{drive}'"),
-            "get",
-            "FreeSpace",
-            "/value",
-        ])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if let Some(value) = line.trim().strip_prefix("FreeSpace=") {
-            return value.parse().ok();
-        }
+    let name = drive.trim_end_matches('\\').as_bytes();
+    if name.len() != 2 || !name[0].is_ascii_alphabetic() || name[1] != b':' {
+        return None;
     }
+    let root = [name[0] as u16, b':' as u16, b'\\' as u16, 0];
+    let mut available = 0;
+    let result = unsafe {
+        GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (result != 0).then_some(available)
+}
+
+/// 非 Windows 平台无法查询 Windows 盘符。
+#[cfg(not(windows))]
+pub fn free_bytes_on_drive(_drive: &str) -> Option<u64> {
     None
 }
 
@@ -80,7 +101,9 @@ pub struct SystemInfoPayload {
 /// 通过 PowerShell CIM 采集非敏感系统信息快照。
 pub fn load_system_info() -> Result<SystemInfoPayload, String> {
     let script = r#"
-$os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture,LastBootUpTime,TotalVisibleMemorySize,FreePhysicalMemory
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+$os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture,@{Name='LastBootUpTime';Expression={$_.LastBootUpTime.ToString('o')}},TotalVisibleMemorySize,FreePhysicalMemory
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name,NumberOfCores,NumberOfLogicalProcessors,CurrentClockSpeed,LoadPercentage
 $disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,FileSystem,Size,FreeSpace
 $displays = Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate

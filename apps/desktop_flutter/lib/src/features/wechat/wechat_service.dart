@@ -118,6 +118,17 @@ class WechatCategoryResult {
   final int skipped;
 
   bool get hasFiles => fileCount > 0;
+
+  /// 生成筛选后的分类视图，数量、大小和可选文件保持一致。
+  WechatCategoryResult withFiles(List<WechatFileItem> visible) =>
+      WechatCategoryResult(
+        rule: rule,
+        accountId: accountId,
+        bytes: visible.fold(0, (total, file) => total + file.bytes),
+        fileCount: visible.length,
+        files: visible,
+        skipped: skipped,
+      );
 }
 
 class WechatCleanResult {
@@ -140,8 +151,7 @@ class WechatCleanResult {
   final String? errorCode;
 
   bool get isBlockedByWechat => errorCode == 'WX_RUNNING';
-  bool get isSpaceInsufficient =>
-      errorCode == 'QUARANTINE_SPACE_INSUFFICIENT';
+  bool get isSpaceInsufficient => errorCode == 'QUARANTINE_SPACE_INSUFFICIENT';
 }
 
 /// 微信专清服务：默认走 Rust FFI。
@@ -149,16 +159,24 @@ class WechatService {
   WechatService();
 
   Future<List<WechatAccount>> discoverAccounts() async {
-    if (!NativeBridge.isAvailable) return const [];
-    final raw = NativeBridge.instance.call('wechat.discover') as List<dynamic>;
+    if (!NativeBridge.isAvailable) {
+      throw StateError('无法加载微信扫描引擎');
+    }
+    final raw =
+        (await NativeBridge.callAsync('wechat.discover')) as List<dynamic>;
     return raw
-        .map((item) => WechatAccount.fromJson(Map<String, dynamic>.from(item as Map)))
+        .map(
+          (item) =>
+              WechatAccount.fromJson(Map<String, dynamic>.from(item as Map)),
+        )
         .toList();
   }
 
   Future<WechatAccount?> validateCustomRoot(String path) async {
     if (!NativeBridge.isAvailable) return null;
-    final raw = NativeBridge.instance.call('wechat.validate_root', {'path': path});
+    final raw = await NativeBridge.callAsync('wechat.validate_root', {
+      'path': path,
+    });
     if (raw == null) return null;
     return WechatAccount.fromJson(Map<String, dynamic>.from(raw as Map));
   }
@@ -173,13 +191,15 @@ class WechatService {
           'CSV',
           '/NH',
         ]);
-        if ((result.stdout as String).toLowerCase().contains(image.toLowerCase())) {
+        if ((result.stdout as String).toLowerCase().contains(
+          image.toLowerCase(),
+        )) {
           return true;
         }
       }
       return false;
     }
-    final raw = NativeBridge.instance.call('wechat.is_running');
+    final raw = await NativeBridge.callAsync('wechat.is_running');
     return raw['running'] == true;
   }
 
@@ -191,9 +211,11 @@ class WechatService {
   }) async {
     if (!NativeBridge.isAvailable) return const [];
     onProgress?.call(0.05);
-    final raw = NativeBridge.instance.call('wechat.scan', {
-      'account': account.toJson(),
-    }) as List<dynamic>;
+    final raw =
+        (await NativeBridge.runCancellable('wechat.scan', {
+              'account': account.toJson(),
+            }, shouldCancel))
+            as List<dynamic>;
     onProgress?.call(1);
     return raw.map(_categoryFromJson).toList();
   }
@@ -227,6 +249,7 @@ class WechatService {
           'ruleId': category.rule.id,
           'path': file.path,
           'bytes': file.bytes,
+          'modifiedMs': file.modified.millisecondsSinceEpoch,
           'recoverable': category.rule.recoverable,
           'retentionDays': category.rule.retentionDays,
           'allowClean': category.rule.allowClean,
@@ -236,13 +259,13 @@ class WechatService {
 
     onProgress?.call(0.05, 0);
     try {
-      final raw = NativeBridge.instance.call('wechat.clean', {
+      final raw = await NativeBridge.runCancellable('wechat.clean', {
         'accountId': categories.isEmpty ? '' : categories.first.accountId,
         'quarantineDays': quarantineDays,
         if (quarantineRoot != null && quarantineRoot.trim().isNotEmpty)
           'quarantinePath': quarantineRoot,
         'selected': selected,
-      });
+      }, shouldCancel);
       final result = WechatCleanResult(
         quarantinedBytes: (raw['quarantinedBytes'] as num?)?.toInt() ?? 0,
         quarantinedFiles: (raw['quarantinedFiles'] as num?)?.toInt() ?? 0,
@@ -252,10 +275,7 @@ class WechatService {
         failedFiles: (raw['failedFiles'] as num?)?.toInt() ?? 0,
         errorCode: raw['errorCode']?.toString(),
       );
-      onProgress?.call(
-        1,
-        result.quarantinedBytes + result.deletedBytes,
-      );
+      onProgress?.call(1, result.quarantinedBytes + result.deletedBytes);
       return result;
     } on NativeApiException catch (error) {
       return WechatCleanResult(
@@ -275,19 +295,16 @@ class WechatService {
 
   WechatCategoryResult _categoryFromJson(dynamic raw) {
     final map = Map<String, dynamic>.from(raw as Map);
-    final files =
-        (map['files'] as List? ?? const [])
-            .map((item) {
-              final file = Map<String, dynamic>.from(item as Map);
-              return WechatFileItem(
-                path: file['path']?.toString() ?? '',
-                bytes: (file['bytes'] as num?)?.toInt() ?? 0,
-                modified: DateTime.fromMillisecondsSinceEpoch(
-                  (file['modifiedMs'] as num?)?.toInt() ?? 0,
-                ),
-              );
-            })
-            .toList();
+    final files = (map['files'] as List? ?? const []).map((item) {
+      final file = Map<String, dynamic>.from(item as Map);
+      return WechatFileItem(
+        path: file['path']?.toString() ?? '',
+        bytes: (file['bytes'] as num?)?.toInt() ?? 0,
+        modified: DateTime.fromMillisecondsSinceEpoch(
+          ((file['modifiedMs'] ?? file['modified_ms']) as num?)?.toInt() ?? 0,
+        ),
+      );
+    }).toList();
     return WechatCategoryResult(
       rule: WechatCategoryRule.fromJson(
         Map<String, dynamic>.from(map['rule'] as Map),

@@ -1,10 +1,10 @@
 ﻿//! 安全清理引擎：扫描明确根目录；可恢复项优先移入隔离区，不可恢复项直接删除。
 
 use c_drive_manager_quarantine::{QuarantineCandidate, QuarantineService};
-use c_drive_manager_scanner::{scan_roots, ScanOptions, ScannedFile};
+use c_drive_manager_scanner::{matches_scan, scan_roots, ScanOptions, ScannedFile};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +31,7 @@ pub struct CleanupCategoryResult {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupScanRequest {
+    pub scan_id: Option<u64>,
     #[serde(default)]
     pub scan_mode: Option<String>,
     #[serde(default)]
@@ -42,6 +43,7 @@ pub struct CleanupScanRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupCleanRequest {
+    pub scan_id: Option<u64>,
     pub items: Vec<CleanupItem>,
     #[serde(default)]
     pub quarantine_days: Option<u32>,
@@ -54,6 +56,7 @@ pub struct CleanupCleanRequest {
 pub struct CleanupItem {
     pub path: String,
     pub bytes: u64,
+    pub modified_ms: Option<u64>,
     pub category: String,
     pub recoverable: bool,
     #[serde(default)]
@@ -77,12 +80,17 @@ struct RuleDef {
     roots: Vec<PathBuf>,
 }
 
-pub fn scan_cleanup(request: &CleanupScanRequest) -> Vec<CleanupCategoryResult> {
+/// 扫描内置规则，在规则之间及目录遍历期间响应取消。
+pub fn scan_cleanup(
+    request: &CleanupScanRequest,
+    should_cancel: &dyn Fn() -> bool,
+) -> Vec<CleanupCategoryResult> {
     let options = scan_options_from(request);
     build_rules()
         .into_iter()
+        .take_while(|_| !should_cancel())
         .map(|def| {
-            let (files, bytes, skipped) = scan_roots(&def.roots, None, &|| false, &options);
+            let (files, bytes, skipped) = scan_roots(&def.roots, None, should_cancel, &options);
             CleanupCategoryResult {
                 rule: def.rule,
                 bytes,
@@ -95,14 +103,22 @@ pub fn scan_cleanup(request: &CleanupScanRequest) -> Vec<CleanupCategoryResult> 
 }
 
 /// 执行清理：可恢复项进隔离；不可恢复项直接删除。
-pub fn clean_files(request: CleanupCleanRequest) -> CleanupExecutionResult {
+pub fn clean_files(
+    request: CleanupCleanRequest,
+    should_cancel: &dyn Fn() -> bool,
+) -> CleanupExecutionResult {
     let mut to_quarantine = Vec::new();
     let mut to_delete = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut skipped_files = 0u32;
 
     for item in request.items {
         let key = item.path.replace('/', "\\").to_lowercase();
         if !seen.insert(key) {
+            continue;
+        }
+        if should_cancel() || !matches_scan(Path::new(&item.path), item.bytes, item.modified_ms) {
+            skipped_files += 1;
             continue;
         }
         if item.recoverable {
@@ -114,7 +130,7 @@ pub fn clean_files(request: CleanupCleanRequest) -> CleanupExecutionResult {
                 retention_days: item.retention_days.or(Some(7)),
             });
         } else {
-            to_delete.push((item.path, item.bytes));
+            to_delete.push((item.path, item.bytes, item.modified_ms));
         }
     }
 
@@ -122,16 +138,15 @@ pub fn clean_files(request: CleanupCleanRequest) -> CleanupExecutionResult {
     let mut deleted_files = 0u32;
     let mut quarantined_bytes = 0u64;
     let mut quarantined_files = 0u32;
-    let mut skipped_files = 0u32;
     let mut failed_files = 0u32;
-    let mut error_code = None;
+    let mut error_code = should_cancel().then(|| "CANCELLED".into());
 
     if !to_quarantine.is_empty() {
         let service = QuarantineService {
             default_retention_days: request.quarantine_days.unwrap_or(7),
             configured_root: request.quarantine_path.filter(|s| !s.trim().is_empty()),
         };
-        match service.quarantine_files(&to_quarantine) {
+        match service.quarantine_files_until(&to_quarantine, should_cancel) {
             Ok(result) => {
                 if result.error_code.as_deref() == Some("QUARANTINE_SPACE_INSUFFICIENT") {
                     return CleanupExecutionResult {
@@ -154,9 +169,15 @@ pub fn clean_files(request: CleanupCleanRequest) -> CleanupExecutionResult {
         }
     }
 
-    for (path, bytes) in to_delete {
+    let total = to_delete.len();
+    for (position, (path, bytes, modified_ms)) in to_delete.into_iter().enumerate() {
+        if should_cancel() {
+            skipped_files += (total - position) as u32;
+            error_code = Some("CANCELLED".into());
+            break;
+        }
         let file = PathBuf::from(&path);
-        if !file.exists() {
+        if !matches_scan(&file, bytes, modified_ms) {
             skipped_files += 1;
             continue;
         }
@@ -193,12 +214,12 @@ fn scan_options_from(request: &CleanupScanRequest) -> ScanOptions {
                 None
             },
             max_files_per_root: Some(8_000),
-            yield_every: if game_mode { 800 } else { 200 },
+            yield_every: if game_mode { 64 } else { 200 },
         },
         "deep" => ScanOptions {
-            skip_larger_than_bytes: None,
+            skip_larger_than_bytes: skip_large.then_some(200 * 1024 * 1024),
             max_files_per_root: None,
-            yield_every: if game_mode { 1200 } else { 400 },
+            yield_every: if game_mode { 128 } else { 400 },
         },
         _ => ScanOptions {
             skip_larger_than_bytes: if skip_large {
@@ -207,7 +228,7 @@ fn scan_options_from(request: &CleanupScanRequest) -> ScanOptions {
                 None
             },
             max_files_per_root: Some(50_000),
-            yield_every: if game_mode { 1000 } else { 250 },
+            yield_every: if game_mode { 96 } else { 250 },
         },
     }
 }

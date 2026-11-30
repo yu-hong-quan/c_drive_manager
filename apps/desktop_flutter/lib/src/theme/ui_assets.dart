@@ -107,17 +107,13 @@ class UiAssetIcon extends StatelessWidget {
         width: size,
         height: size,
         fit: BoxFit.contain,
-        errorBuilder: (_, __, ___) => _fallbackIcon(),
+        errorBuilder: (_, _, _) => _fallbackIcon(),
       );
     }
     return _fallbackIcon();
   }
 
   Widget _fallbackIcon() {
-    return Icon(
-      fallback ?? Icons.image_outlined,
-      size: size,
-      color: color,
-    );
+    return Icon(fallback ?? Icons.image_outlined, size: size, color: color);
   }
 }

@@ -2,6 +2,10 @@
 
 C 盘管家是一个面向 Windows 10/11 的本地磁盘空间管理工具。V1.0 优先交付离线桌面端，围绕安全清理、微信专清、应用迁移、系统信息和隔离恢复展开。
 
+## 下载安装
+
+[下载 Windows 安装包（x64）](https://github.com/yu-hong-quan/c_drive_manager/releases/download/v1.0.0/CDriveManager-Setup-1.0.0.exe) · [查看所有版本](https://github.com/yu-hong-quan/c_drive_manager/releases)
+
 ## Architecture
 
 V1.0 使用单仓库、多模块、多产物架构：
@@ -51,6 +55,7 @@ dist\CDriveManager-Setup-1.0.0.exe
 用户双击该安装程序，按向导即可安装到电脑（开始菜单可启动，支持卸载）。
 
 卸载方式：
+
 - 开始菜单 →「卸载 C 盘管家」
 - 安装目录中的 `Uninstall.exe` 或「卸载 C 盘管家」快捷方式
 - Windows「应用和功能」中卸载

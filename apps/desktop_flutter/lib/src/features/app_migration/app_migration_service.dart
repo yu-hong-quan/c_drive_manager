@@ -1,9 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import '../../native/elevation_helper.dart';
 import '../../native/native_bridge.dart';
-import '../system_info/system_info_service.dart';
 
 enum AppCompatibility { movable, caution, unsupported }
 
@@ -38,18 +36,18 @@ class MigratableApp {
   bool get selectable => compatibility != AppCompatibility.unsupported;
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'version': version,
-        'publisher': publisher,
-        'bitness': bitness,
-        'installPath': installPath,
-        'executablePath': executablePath,
-        'sizeBytes': sizeBytes,
-        'running': running,
-        'compatibility': compatibility.name,
-        'reasons': reasons,
-      };
+    'id': id,
+    'name': name,
+    'version': version,
+    'publisher': publisher,
+    'bitness': bitness,
+    'installPath': installPath,
+    'executablePath': executablePath,
+    'sizeBytes': sizeBytes,
+    'running': running,
+    'compatibility': compatibility.name,
+    'reasons': reasons,
+  };
 }
 
 /// Fixed local volume that can be evaluated as a migration target.
@@ -70,11 +68,11 @@ class MigrationTargetVolume {
       drive.toUpperCase() != 'C:' && fileSystem.toUpperCase() == 'NTFS';
 
   Map<String, dynamic> toJson() => {
-        'drive': drive,
-        'fileSystem': fileSystem,
-        'totalBytes': totalBytes,
-        'freeBytes': freeBytes,
-      };
+    'drive': drive,
+    'fileSystem': fileSystem,
+    'totalBytes': totalBytes,
+    'freeBytes': freeBytes,
+  };
 }
 
 /// Stored transaction preview for a migration request.
@@ -134,23 +132,33 @@ class MigrationExecutionResult {
     required this.migrated,
     required this.failed,
     required this.messages,
+    this.cancelled = false,
   });
 
   final List<String> migrated;
   final List<String> failed;
   final List<String> messages;
+  final bool cancelled;
 
   bool get hasFailure => failed.isNotEmpty;
 }
 
+/// 迁移中断后可恢复的应用记录。
+class PendingMigration {
+  const PendingMigration({required this.id, required this.appName});
+
+  final String id;
+  final String appName;
+}
+
 /// 扫描 C 盘非系统 Win32 应用并创建本地优先事务计划。
-/// 优先走 Rust FFI；引擎不可用时回退到 Dart PowerShell / robocopy。
+/// 只读盘点可回退到 PowerShell，迁移与恢复由 Rust 引擎执行。
 class AppMigrationService {
   Future<List<MigratableApp>> scanApps() async {
     if (NativeBridge.isAvailable) {
       try {
         final payload = _asMap(
-          NativeBridge.instance.call('migration.scan_apps'),
+          await NativeBridge.callAsync('migration.scan_apps'),
         );
         final apps = <MigratableApp>[];
         final seen = <String>{};
@@ -174,7 +182,7 @@ class AppMigrationService {
     if (NativeBridge.isAvailable) {
       try {
         final payload = _asMap(
-          NativeBridge.instance.call('migration.scan_targets'),
+          await NativeBridge.callAsync('migration.scan_targets'),
         );
         return _asList(payload['volumes'])
             .map((item) => _volumeFromJson(_asMap(item)))
@@ -191,46 +199,52 @@ class AppMigrationService {
     required List<MigratableApp> apps,
     required MigrationTargetVolume target,
   }) async {
-    if (NativeBridge.isAvailable) {
-      try {
-        final raw = _asMap(
-          NativeBridge.instance.call('migration.create_plan', {
-            'apps': [for (final app in apps) app.toJson()],
-            'target': target.toJson(),
-          }),
-        );
-        return _planResultFromJson(raw, appsFallback: apps);
-      } on Object {
-        // 回退 Dart。
-      }
-    }
-    return _createPlanDart(apps: apps, target: target);
+    final raw = _asMap(
+      await NativeBridge.callAsync('migration.create_plan', {
+        'apps': [for (final app in apps) app.toJson()],
+        'target': target.toJson(),
+      }),
+    );
+    final plan = _asMap(raw['plan']);
+    final createdAt = _string(plan['createdAt']);
+    final millis = int.tryParse(createdAt);
+    return MigrationPlanResult(
+      plan: MigrationPlan(
+        id: _string(plan['id']),
+        targetDrive: _string(plan['targetDrive']),
+        apps: apps,
+        totalBytes: _parseInt(plan['totalBytes']),
+        createdAt: millis == null
+            ? DateTime.parse(createdAt)
+            : DateTime.fromMillisecondsSinceEpoch(millis),
+        transactionPath: _string(plan['transactionPath']),
+      ),
+      blockers: _asList(raw['blockers']).map((value) => '$value').toList(),
+      warnings: _asList(raw['warnings']).map((value) => '$value').toList(),
+    );
   }
 
-  Future<MigrationExecutionResult> executePlan(
-    MigrationPlan plan, {
-    String? targetRootPath,
-    Set<String> desktopShortcutAppIds = const {},
-    void Function(MigrationProgress progress)? onProgress,
-  }) async {
-    if (NativeBridge.isAvailable) {
-      try {
-        return await _executePlanNative(
-          plan,
-          targetRootPath: targetRootPath,
-          desktopShortcutAppIds: desktopShortcutAppIds,
-          onProgress: onProgress,
-        );
-      } on Object {
-        // 回退 Dart 执行路径。
-      }
+  /// 获取可能在源目录改名后中断的迁移记录。
+  Future<List<PendingMigration>> pendingMigrations() async {
+    if (!NativeBridge.isAvailable) return const [];
+    try {
+      final raw = await NativeBridge.callAsync('migration.pending');
+      return [
+        for (final item in _asList(raw))
+          PendingMigration(
+            id: _string(_asMap(item)['id']),
+            appName: _string(_asMap(item)['appName']),
+          ),
+      ];
+    } on NativeApiException catch (error) {
+      if (error.code == 'UNKNOWN_METHOD') return const [];
+      rethrow;
     }
-    return _executePlanDart(
-      plan,
-      targetRootPath: targetRootPath,
-      desktopShortcutAppIds: desktopShortcutAppIds,
-      onProgress: onProgress,
-    );
+  }
+
+  /// 恢复任务的原安装目录，保留迁移目标中的副本。
+  Future<void> recoverMigration(String id) async {
+    await NativeBridge.callAsync('migration.recover', {'id': id});
   }
 
   Future<List<MigratableApp>> _scanAppsDart() async {
@@ -260,99 +274,38 @@ class AppMigrationService {
         .toList();
   }
 
-  Future<MigrationPlanResult> _createPlanDart({
-    required List<MigratableApp> apps,
-    required MigrationTargetVolume target,
-  }) async {
-    final blockers = <String>[];
-    final warnings = <String>[];
-    final totalBytes = apps.fold<int>(0, (sum, app) => sum + app.sizeBytes);
-
-    if (apps.isEmpty) {
-      blockers.add('请选择至少一个可迁移应用');
-    }
-    if (!target.usable) {
-      blockers.add('目标盘必须是非 C 盘的本地固定 NTFS 卷');
-    }
-    if (target.freeBytes <= totalBytes * 1.15) {
-      blockers.add('目标盘剩余空间不足，需预留至少 15% 校验空间');
-    }
-    if (apps.any((app) => app.running)) {
-      warnings.add('存在运行中的应用，执行迁移前需要先正常退出');
-    }
-    if (apps.any((app) => app.compatibility == AppCompatibility.caution)) {
-      warnings.add('包含“需谨慎”应用，执行前应展开查看风险说明');
-    }
-
-    final now = DateTime.now();
-    final id = 'move-${now.millisecondsSinceEpoch}';
-    final file = await _transactionFile(id);
-    final plan = MigrationPlan(
-      id: id,
-      targetDrive: target.drive,
-      apps: apps,
-      totalBytes: totalBytes,
-      createdAt: now,
-      transactionPath: file.path,
-    );
-
-    await file.parent.create(recursive: true);
-    await file.writeAsString(
-      const JsonEncoder.withIndent('  ').convert({
-        'id': id,
-        'status': blockers.isEmpty ? 'planned' : 'blocked',
-        'createdAt': now.toIso8601String(),
-        'targetDrive': target.drive,
-        'totalBytes': totalBytes,
-        'blockers': blockers,
-        'warnings': warnings,
-        'apps': [for (final app in apps) app.toJson()],
-        // The native mover must follow this ordered transaction recipe so failed
-        // migrations can roll back without leaving the original path broken.
-        'recipe': [
-          'validate-target-volume',
-          'request-app-exit',
-          'copy-to-target-temp',
-          'verify-file-count-size-hash',
-          'rename-source-to-backup',
-          'create-directory-junction',
-          'verify-original-path',
-          'mark-backup-for-delayed-cleanup',
-        ],
-      }),
-    );
-
-    return MigrationPlanResult(
-      plan: plan,
-      blockers: blockers,
-      warnings: warnings,
-    );
-  }
-
-  Future<MigrationExecutionResult> _executePlanNative(
+  /// 按应用执行计划，在完成当前应用之后响应取消并保存已完成的结果。
+  Future<MigrationExecutionResult> executePlan(
     MigrationPlan plan, {
     String? targetRootPath,
     Set<String> desktopShortcutAppIds = const {},
     void Function(MigrationProgress progress)? onProgress,
+    bool Function()? shouldCancel,
   }) async {
     final migrated = <String>[];
     final failed = <String>[];
     final messages = <String>[];
     final helperPath = _resolveHelperPath();
+    var cancelled = false;
 
     for (var i = 0; i < plan.apps.length; i++) {
+      if (shouldCancel?.call() == true) {
+        cancelled = true;
+        messages.add('剩余 ${plan.apps.length - i} 个应用未执行。');
+        break;
+      }
       final app = plan.apps[i];
       final baseProgress = i / plan.apps.length;
       final stepSize = 1 / plan.apps.length;
       onProgress?.call(
         MigrationProgress(
-          value: (baseProgress + 0.1 * stepSize).clamp(0.0, 1.0),
-          message: '正在迁移 ${app.name}',
+          value: baseProgress,
+          message: '正在处理第 ${i + 1} 个应用，共 ${plan.apps.length} 个：${app.name}',
         ),
       );
 
       final data = _asMap(
-        NativeBridge.instance.call('migration.execute_app', {
+        await NativeBridge.callAsync('migration.execute_app', {
           'planId': plan.id,
           'app': app.toJson(),
           'targetDrive': plan.targetDrive,
@@ -369,8 +322,10 @@ class AppMigrationService {
           try {
             final targetPath = _string(data['targetPath']);
             if (targetPath.isNotEmpty) {
-              final shortcutPath =
-                  await _createDesktopShortcut(app, targetPath);
+              final shortcutPath = await _createDesktopShortcut(
+                app,
+                targetPath,
+              );
               messages.add('${app.name} 桌面快捷方式已创建：$shortcutPath');
             }
           } on Object catch (error) {
@@ -390,184 +345,26 @@ class AppMigrationService {
     }
 
     try {
-      NativeBridge.instance.call('migration.append_log', {
+      await NativeBridge.callAsync('migration.append_log', {
         'transactionPath': plan.transactionPath,
         'migrated': migrated,
         'failed': failed,
         'messages': messages,
+        'cancelled': cancelled,
       });
     } on Object {
-      await _appendExecutionLog(plan, migrated, failed, messages);
+      messages.add('迁移结果已返回，但事务摘要保存失败。');
     }
 
-    onProgress?.call(const MigrationProgress(value: 1, message: '迁移任务完成'));
+    if (!cancelled) {
+      onProgress?.call(const MigrationProgress(value: 1, message: '迁移任务完成'));
+    }
     return MigrationExecutionResult(
       migrated: migrated,
       failed: failed,
       messages: messages,
+      cancelled: cancelled,
     );
-  }
-
-  Future<MigrationExecutionResult> _executePlanDart(
-    MigrationPlan plan, {
-    String? targetRootPath,
-    Set<String> desktopShortcutAppIds = const {},
-    void Function(MigrationProgress progress)? onProgress,
-  }) async {
-    final migrated = <String>[];
-    final failed = <String>[];
-    final messages = <String>[];
-    final targetRootBase = _normalizeTargetRootPath(
-      targetRootPath,
-      plan.targetDrive,
-    );
-
-    for (var i = 0; i < plan.apps.length; i++) {
-      final app = plan.apps[i];
-      final baseProgress = i / plan.apps.length;
-      final stepSize = 1 / plan.apps.length;
-      void progress(double inner, String message) {
-        onProgress?.call(
-          MigrationProgress(
-            value: (baseProgress + inner * stepSize).clamp(0.0, 1.0),
-            message: message,
-          ),
-        );
-      }
-
-      try {
-        progress(0.05, '正在检查 ${app.name}');
-        final source = Directory(app.installPath);
-        if (!await source.exists()) {
-          throw AppMigrationException('原安装目录不存在：${app.installPath}');
-        }
-        if (await _isAppRunning(app.installPath)) {
-          throw AppMigrationException('应用仍在运行，请退出后再迁移：${app.name}');
-        }
-
-        final targetRoot = Directory(targetRootBase);
-        final targetDir = Directory(
-          _joinWindowsPath(
-            targetRoot.path,
-            _sourceFolderName(app.installPath, app.name),
-          ),
-        );
-        final tempDir = Directory('${targetDir.path}.copying-${plan.id}');
-        final backupDir = Directory('${app.installPath}.cdm-backup-${plan.id}');
-        if (await targetDir.exists()) {
-          throw AppMigrationException('目标目录已存在：${targetDir.path}');
-        }
-        if (await backupDir.exists()) {
-          throw AppMigrationException('备份目录已存在：${backupDir.path}');
-        }
-
-        await targetRoot.create(recursive: true);
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
-        }
-
-        progress(0.2, '正在复制 ${app.name}');
-        final copyCode = await _robocopy(source.path, tempDir.path);
-        if (copyCode > 7) {
-          throw AppMigrationException('复制失败，Robocopy 退出码：$copyCode');
-        }
-
-        progress(0.55, '正在校验 ${app.name}');
-        final sourceStats = await _directoryStats(source);
-        final targetStats = await _directoryStats(tempDir);
-        if (sourceStats.files != targetStats.files ||
-            sourceStats.bytes != targetStats.bytes) {
-          throw AppMigrationException(
-            '复制校验失败：源 ${sourceStats.files} 个文件 / ${formatBytes(sourceStats.bytes)}，'
-            '目标 ${targetStats.files} 个文件 / ${formatBytes(targetStats.bytes)}',
-          );
-        }
-
-        progress(0.7, '正在创建备份 ${app.name}');
-        await source.rename(backupDir.path);
-        var targetPromoted = false;
-        try {
-          await tempDir.rename(targetDir.path);
-          targetPromoted = true;
-          progress(0.86, '正在建立兼容链接 ${app.name}');
-          final linked = await _createJunction(
-            app.installPath,
-            targetDir.path,
-          );
-          if (!linked || !await Directory(app.installPath).exists()) {
-            throw AppMigrationException('目录联接创建失败：${app.name}');
-          }
-        } on Object {
-          await _rollbackApp(
-            app.installPath,
-            backupDir,
-            targetDir,
-            targetPromoted,
-          );
-          rethrow;
-        }
-
-        migrated.add(app.name);
-        messages.add('${app.name} 已迁移，备份保留在 ${backupDir.path}');
-        if (desktopShortcutAppIds.contains(app.id)) {
-          try {
-            final shortcutPath = await _createDesktopShortcut(
-              app,
-              targetDir.path,
-            );
-            messages.add('${app.name} 桌面快捷方式已创建：$shortcutPath');
-          } on Object catch (error) {
-            messages.add('${app.name} 已迁移，但桌面快捷方式创建失败：$error');
-          }
-        }
-        progress(1, '${app.name} 迁移完成');
-      } on Object catch (error) {
-        failed.add(app.name);
-        messages.add('${app.name} 迁移失败：$error');
-      }
-    }
-
-    await _appendExecutionLog(plan, migrated, failed, messages);
-    onProgress?.call(const MigrationProgress(value: 1, message: '迁移任务完成'));
-    return MigrationExecutionResult(
-      migrated: migrated,
-      failed: failed,
-      messages: messages,
-    );
-  }
-
-  MigrationPlanResult _planResultFromJson(
-    Map<String, dynamic> json, {
-    required List<MigratableApp> appsFallback,
-  }) {
-    final planJson = _asMap(json['plan']);
-    final apps = _asList(planJson['apps'])
-        .map((item) => _appFromJson(_asMap(item)))
-        .whereType<MigratableApp>()
-        .toList();
-    return MigrationPlanResult(
-      plan: MigrationPlan(
-        id: _string(planJson['id']),
-        targetDrive: _string(planJson['targetDrive']),
-        apps: apps.isEmpty ? appsFallback : apps,
-        totalBytes: _parseInt(planJson['totalBytes']),
-        createdAt: _parseDateTime(planJson['createdAt']),
-        transactionPath: _string(planJson['transactionPath']),
-      ),
-      blockers: _asList(json['blockers']).map((item) => '$item').toList(),
-      warnings: _asList(json['warnings']).map((item) => '$item').toList(),
-    );
-  }
-
-  DateTime _parseDateTime(dynamic value) {
-    final text = '$value'.trim();
-    final parsed = DateTime.tryParse(text);
-    if (parsed != null) return parsed;
-    final millis = int.tryParse(text);
-    if (millis != null) {
-      return DateTime.fromMillisecondsSinceEpoch(millis);
-    }
-    return DateTime.now();
   }
 
   String? _resolveHelperPath() {
@@ -635,52 +432,6 @@ class AppMigrationService {
       throw AppMigrationException('应用迁移扫描失败：${result.stderr}');
     }
     return jsonDecode(result.stdout as String) as Map<String, dynamic>;
-  }
-
-  Future<bool> _isAppRunning(String installPath) async {
-    final escapedPath = _powerShellSingleQuote(installPath.toLowerCase());
-    final result = await Process.run('powershell', [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      "\$path = '$escapedPath'; "
-          "\$count = @(Get-CimInstance Win32_Process | Where-Object { "
-          "\$_.ExecutablePath -and \$_.ExecutablePath.ToLowerInvariant().StartsWith(\$path) }).Count; "
-          'Write-Output \$count',
-    ]);
-    return (int.tryParse('${result.stdout}'.trim()) ?? 0) > 0;
-  }
-
-  Future<int> _robocopy(String source, String target) async {
-    final result = await Process.run('robocopy', [
-      source,
-      target,
-      '/E',
-      '/COPY:DAT',
-      '/DCOPY:DAT',
-      '/R:1',
-      '/W:1',
-      '/XJ',
-      '/NFL',
-      '/NDL',
-      '/NP',
-    ]);
-    return result.exitCode;
-  }
-
-  Future<bool> _createJunction(String linkPath, String targetPath) async {
-    try {
-      await ElevationHelper().createJunction(
-        linkPath: linkPath,
-        targetPath: targetPath,
-      );
-      return true;
-    } on ElevationHelperException {
-      return false;
-    } on Object {
-      return false;
-    }
   }
 
   Future<String> _createDesktopShortcut(
@@ -790,67 +541,6 @@ $shortcut.Save()
     return Directory('${Platform.environment['PUBLIC']}\\Desktop');
   }
 
-  Future<void> _rollbackApp(
-    String sourcePath,
-    Directory backupDir,
-    Directory targetDir,
-    bool targetPromoted,
-  ) async {
-    await Process.run('cmd', ['/c', 'rmdir', sourcePath]);
-    if (targetPromoted && await targetDir.exists()) {
-      await targetDir.delete(recursive: true);
-    }
-    if (await backupDir.exists() && !await Directory(sourcePath).exists()) {
-      await backupDir.rename(sourcePath);
-    }
-  }
-
-  Future<_DirectoryStats> _directoryStats(Directory directory) async {
-    var files = 0;
-    var bytes = 0;
-    await for (final entity in directory.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File) continue;
-      try {
-        final stat = await entity.stat();
-        files++;
-        bytes += stat.size;
-      } on FileSystemException {
-        // Robocopy may skip inaccessible files; the verification then catches
-        // the mismatch and prevents replacing the original directory.
-      }
-    }
-    return _DirectoryStats(files: files, bytes: bytes);
-  }
-
-  Future<void> _appendExecutionLog(
-    MigrationPlan plan,
-    List<String> migrated,
-    List<String> failed,
-    List<String> messages,
-  ) async {
-    final file = File(plan.transactionPath);
-    if (!await file.exists()) return;
-    final data = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-    data['status'] = failed.isEmpty
-        ? 'migrated'
-        : (migrated.isEmpty ? 'failed' : 'partial');
-    data['executedAt'] = DateTime.now().toIso8601String();
-    data['migrated'] = migrated;
-    data['failed'] = failed;
-    data['messages'] = messages;
-    await file.writeAsString(const JsonEncoder.withIndent('  ').convert(data));
-  }
-
-  Future<File> _transactionFile(String id) async {
-    final appData =
-        Platform.environment['APPDATA'] ??
-        '${Platform.environment['USERPROFILE']}\\AppData\\Roaming';
-    return File('$appData\\CDriveManager\\migration_transactions\\$id.json');
-  }
-
   Map<String, dynamic> _asMap(dynamic value) {
     if (value is Map<String, dynamic>) return value;
     if (value is Map) return value.cast<String, dynamic>();
@@ -877,30 +567,6 @@ $shortcut.Save()
     return sanitized.isEmpty ? 'app' : sanitized;
   }
 
-  String _sourceFolderName(String installPath, String fallbackName) {
-    final normalized = installPath
-        .replaceAll('/', '\\')
-        .replaceFirst(RegExp(r'\\+$'), '');
-    final segments = normalized.split('\\').where((item) => item.isNotEmpty);
-    final folderName = segments.isEmpty ? fallbackName : segments.last;
-    // Preserve the original install folder name whenever possible; sanitize
-    // only as a guard for malformed registry paths that cannot become a folder.
-    return _safeFileName(folderName);
-  }
-
-  String _normalizeTargetRootPath(String? value, String targetDrive) {
-    final drive = targetDrive.endsWith(':') ? targetDrive : '$targetDrive:';
-    final raw = (value == null || value.trim().isEmpty)
-        ? '$drive\\CDriveManager\\MigratedApps'
-        : value.trim().replaceAll('/', '\\');
-    final normalized = raw.contains(':') ? raw : _joinWindowsPath(drive, raw);
-    final withSlash = normalized.endsWith('\\') ? normalized : normalized;
-    if (!withSlash.toLowerCase().startsWith(drive.toLowerCase())) {
-      throw AppMigrationException('目标文件夹必须位于 $drive 盘内：$normalized');
-    }
-    return withSlash;
-  }
-
   String _joinWindowsPath(String root, String child) {
     final normalizedRoot = root.trim().replaceAll('/', '\\');
     final normalizedChild = child.trim().replaceAll('/', '\\');
@@ -922,15 +588,6 @@ $shortcut.Save()
     final relative = normalizedChild.substring(parentLower.length);
     return relative.isEmpty ? null : relative;
   }
-
-  String _powerShellSingleQuote(String value) => value.replaceAll("'", "''");
-}
-
-class _DirectoryStats {
-  const _DirectoryStats({required this.files, required this.bytes});
-
-  final int files;
-  final int bytes;
 }
 
 class AppMigrationException implements Exception {

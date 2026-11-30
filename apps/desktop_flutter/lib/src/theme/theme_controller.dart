@@ -17,20 +17,18 @@ class AppThemeController extends ChangeNotifier {
 
   Future<void> load() async {
     final settings = await _settingsService.load();
+    await _settingsService.initializePrivacy();
     _themeMode = settings.themeMode == 'dark'
         ? ThemeMode.dark
         : ThemeMode.light;
     notifyListeners();
   }
 
-  Future<void> setThemeMode(String value, {bool persist = true}) async {
+  /// 即时预览主题，设置页确认保存时再统一写入磁盘。
+  void setThemeMode(String value) {
     final nextMode = value == 'dark' ? ThemeMode.dark : ThemeMode.light;
     if (_themeMode == nextMode) return;
     _themeMode = nextMode;
     notifyListeners();
-    if (persist) {
-      final settings = await _settingsService.load();
-      await _settingsService.save(settings.copyWith(themeMode: value));
-    }
   }
 }

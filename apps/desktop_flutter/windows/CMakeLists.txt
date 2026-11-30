@@ -107,9 +107,25 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
 
-# 将预构建的 Rust FFI DLL 安装到可执行文件同目录，供 Dart DynamicLibrary 加载。
-set(CDM_FFI_DLL "${CMAKE_CURRENT_SOURCE_DIR}/native/c_drive_manager_ffi.dll")
-if(EXISTS "${CDM_FFI_DLL}")
-  install(FILES "${CDM_FFI_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
+# Flutter 构建和运行都先检查 Rust 产物，DLL 与 Helper 随可执行文件一起安装。
+get_filename_component(CDM_WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+find_program(CDM_CARGO cargo HINTS "$ENV{USERPROFILE}/.cargo/bin")
+if(CDM_CARGO AND EXISTS "${CDM_WORKSPACE}/Cargo.toml")
+  set(CDM_NATIVE_DIR "${CDM_WORKSPACE}/target/release")
+  add_custom_target(cdm_native
+    COMMAND "${CDM_CARGO}" build --locked --release --target-dir "${CDM_WORKSPACE}/target"
+      -p c_drive_manager_ffi -p c_drive_manager_helper
+    WORKING_DIRECTORY "${CDM_WORKSPACE}"
+    VERBATIM
+  )
+  add_dependencies(${BINARY_NAME} cdm_native)
+else()
+  set(CDM_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../native")
+  if(NOT EXISTS "${CDM_NATIVE_DIR}/c_drive_manager_ffi.dll" OR
+     NOT EXISTS "${CDM_NATIVE_DIR}/c_manager_helper.exe")
+    message(FATAL_ERROR "Rust engine missing. Install Cargo or supply the DLL and Helper in desktop_flutter/native.")
+  endif()
 endif()
+install(FILES "${CDM_NATIVE_DIR}/c_drive_manager_ffi.dll"
+              "${CDM_NATIVE_DIR}/c_manager_helper.exe"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../platform/desktop_task.dart';
+import '../../native/native_bridge.dart';
 import '../../theme/app_colors.dart';
 import '../../widgets/animated_app_dialog.dart';
 import '../../widgets/app_card.dart';
@@ -27,6 +29,10 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
   bool _hasScanned = false;
   bool _scanning = false;
   bool _migrating = false;
+  bool _cancelRequested = false;
+  bool _checkingRecovery = true;
+  List<PendingMigration> _pending = const [];
+  String? _recoveryError;
   double _migrationProgress = 0;
   String? _migrationMessage;
   String? _error;
@@ -38,6 +44,70 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
       _apps.where((app) => _selectedIds.contains(app.id)).toList();
 
   @override
+  void initState() {
+    super.initState();
+    _loadRecovery();
+  }
+
+  Future<void> _loadRecovery() async {
+    try {
+      final pending = await _service.pendingMigrations();
+      if (mounted) {
+        setState(() {
+          _pending = pending;
+          _recoveryError = null;
+        });
+      }
+    } on Object {
+      if (mounted) setState(() => _recoveryError = '无法读取迁移恢复记录，请重试。');
+    } finally {
+      if (mounted) setState(() => _checkingRecovery = false);
+    }
+  }
+
+  Future<void> _recover(PendingMigration record) => DesktopTask.run(() async {
+    final confirmed = await showAnimatedAppDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('恢复 ${record.appName}'),
+        content: const Text('将把备份还原到原安装路径，迁移盘中的副本会保留。请先退出该应用。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('恢复原目录'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await _service.recoverMigration(record.id);
+      if (mounted) {
+        setState(() {
+          _lastPlan = null;
+          _error = null;
+        });
+      }
+      await _loadRecovery();
+      if (!mounted) return;
+      await showTaskResultDialog(
+        context: context,
+        kind: TaskResultKind.success,
+        title: '原安装目录已恢复',
+        message: record.appName,
+      );
+    } on NativeApiException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on Object {
+      if (mounted) setState(() => _error = '恢复失败，请检查磁盘连接后重试。');
+    }
+  });
+
+  @override
   Widget build(BuildContext context) {
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 1386),
@@ -46,16 +116,55 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _Header(scanning: _scanning, hasScanned: _hasScanned, onScan: _scan),
+              _Header(
+                scanning: _scanning,
+                hasScanned: _hasScanned,
+                onScan: _scan,
+              ),
               const SizedBox(height: 24),
+              if (_recoveryError != null || _pending.isNotEmpty) ...[
+                AppCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '迁移恢复',
+                        style: Theme.of(context).textTheme.titleLarge,
+                      ),
+                      if (_recoveryError != null)
+                        TextButton(
+                          onPressed: _loadRecovery,
+                          child: Text(_recoveryError!),
+                        ),
+                      for (final record in _pending)
+                        ListTile(
+                          title: Text(record.appName),
+                          subtitle: const Text('检测到未完成的目录切换'),
+                          trailing: OutlinedButton(
+                            onPressed: () => _recover(record),
+                            child: const Text('恢复原目录'),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 18),
+              ],
               _SummaryCard(
                 apps: _apps,
                 selectedBytes: _selectedBytes,
                 selectedCount: _selectedIds.length,
                 targets: _targets,
                 selectedTarget: _target,
-                scanning: _scanning,
-                onTargetChanged: (target) => setState(() => _target = target),
+                scanning:
+                    _scanning ||
+                    _checkingRecovery ||
+                    _pending.isNotEmpty ||
+                    _recoveryError != null,
+                onTargetChanged: (target) => setState(() {
+                  _target = target;
+                  _lastPlan = null;
+                }),
                 onCreatePlan: _createPlan,
               ),
               const SizedBox(height: 22),
@@ -110,8 +219,12 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
           if (_migrating)
             TaskProgressOverlay(
               title: '正在迁移应用',
-              subtitle: _migrationMessage ?? '正在复制、校验并建立兼容链接...',
+              subtitle: _cancelRequested
+                  ? '当前应用处理完成后停止。'
+                  : (_migrationMessage ?? '正在复制、校验并建立兼容链接…'),
               progress: _migrationProgress,
+              onCancel: () => setState(() => _cancelRequested = true),
+              cancelling: _cancelRequested,
               icon: Icons.drive_file_move_outline,
             ),
         ],
@@ -119,53 +232,63 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
     );
   }
 
-  Future<void> _scan() async {
-    if (_migrating) return;
-    setState(() {
-      _scanning = true;
-      _error = null;
-      _lastPlan = null;
-      _lastExecution = null;
-    });
+  Future<void> _scan() => DesktopTask.run(() async {
     try {
-      final results = await Future.wait([
-        _service.scanApps(),
-        _service.scanTargetVolumes(),
-      ]);
-      final apps = results[0] as List<MigratableApp>;
-      final targets = results[1] as List<MigrationTargetVolume>;
-      if (!mounted) return;
+      if (_migrating) return;
       setState(() {
-        _hasScanned = true;
-        _apps = apps;
-        _targets = targets;
-        _target = targets
-            .where((target) => target.usable)
-            .cast<MigrationTargetVolume?>()
-            .firstOrNull;
-        _selectedIds
-          ..clear()
-          ..addAll(
-            apps
-                .where((app) => app.compatibility == AppCompatibility.movable)
-                .map((app) => app.id),
-          );
+        _scanning = true;
+        _error = null;
+        _lastPlan = null;
+        _lastExecution = null;
       });
-    } on Object catch (error) {
-      if (mounted) {
+      try {
+        final results = await Future.wait([
+          _service.scanApps(),
+          _service.scanTargetVolumes(),
+        ]);
+        final apps = results[0] as List<MigratableApp>;
+        final targets = results[1] as List<MigrationTargetVolume>;
+        if (!mounted) return;
         setState(() {
           _hasScanned = true;
-          _error = '$error';
+          _apps = apps;
+          _targets = targets;
+          _target = targets
+              .where((target) => target.usable)
+              .cast<MigrationTargetVolume?>()
+              .firstOrNull;
+          _selectedIds
+            ..clear()
+            ..addAll(
+              apps
+                  .where((app) => app.compatibility == AppCompatibility.movable)
+                  .map((app) => app.id),
+            );
+        });
+      } on Object catch (error) {
+        if (mounted) {
+          setState(() {
+            _hasScanned = true;
+            _error = '$error';
+          });
+        }
+      } finally {
+        if (mounted) setState(() => _scanning = false);
+      }
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _scanning = false;
+          _error = '应用扫描失败，请重试。';
         });
       }
-    } finally {
-      if (mounted) setState(() => _scanning = false);
     }
-  }
+  });
 
   void _toggleApp(MigratableApp app, bool selected) {
-    if (!app.selectable || _scanning) return;
+    if (!app.selectable || DesktopTask.busy.value) return;
     setState(() {
+      _lastPlan = null;
       if (selected) {
         _selectedIds.add(app.id);
       } else {
@@ -175,11 +298,12 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
   }
 
   void _toggleAllSelectableApps(bool selected) {
-    if (_scanning) return;
+    if (DesktopTask.busy.value) return;
     final selectableIds = _apps
         .where((app) => app.selectable)
         .map((app) => app.id);
     setState(() {
+      _lastPlan = null;
       if (selected) {
         _selectedIds.addAll(selectableIds);
       } else {
@@ -196,76 +320,100 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
     });
   }
 
-  Future<void> _createPlan() async {
-    final target = _target;
-    if (target == null || _selectedApps.isEmpty) return;
-    final confirmed = await showAnimatedAppDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('生成应用迁移计划'),
-        content: Text(
-          '将为 ${_selectedApps.length} 个应用生成事务计划，目标盘为 ${target.drive}。\n\n'
-          '当前步骤只写入可回滚迁移计划，不会静默移动目录；执行搬迁前仍需校验进程、空间、链接和备份。',
+  Future<void> _createPlan() => DesktopTask.run(() async {
+    try {
+      final target = _target;
+      if (target == null || _selectedApps.isEmpty) return;
+      final confirmed = await showAnimatedAppDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('生成应用迁移计划'),
+          content: Text(
+            '将为 ${_selectedApps.length} 个应用生成事务计划，目标盘为 ${target.drive}。\n\n'
+            '当前步骤只写入可回滚迁移计划，不会静默移动目录；执行搬迁前仍需校验进程、空间、链接和备份。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('生成计划'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('生成计划'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    final plan = await _service.createPlan(apps: _selectedApps, target: target);
-    if (!mounted) return;
-    setState(() {
-      _lastPlan = plan;
-      _lastExecution = null;
-    });
-  }
-
-  Future<void> _executeMigration() async {
-    final planResult = _lastPlan;
-    if (planResult == null || planResult.blockers.isNotEmpty || _migrating) {
-      return;
+      );
+      if (confirmed != true || !mounted) return;
+      final plan = await _service.createPlan(
+        apps: _selectedApps,
+        target: target,
+      );
+      if (!mounted) return;
+      setState(() {
+        _lastPlan = plan;
+        _lastExecution = null;
+      });
+    } on Object {
+      if (mounted) setState(() => _error = '无法生成计划，请检查目标盘后重试。');
     }
-    final options = await showAnimatedAppDialog<MigrationRunOptions>(
-      context: context,
-      builder: (context) => _MigrationConfirmDialog(plan: planResult.plan),
-    );
-    if (options == null) return;
-    setState(() {
-      _migrating = true;
-      _migrationProgress = 0;
-      _migrationMessage = '准备迁移...';
-      _lastExecution = null;
-      _error = null;
-    });
-    final result = await _service.executePlan(
-      planResult.plan,
-      targetRootPath: options.targetRootPath,
-      desktopShortcutAppIds: options.desktopShortcutAppIds,
-      onProgress: (progress) {
-        if (!mounted) return;
+  });
+
+  Future<void> _executeMigration() => DesktopTask.run(() async {
+    try {
+      final planResult = _lastPlan;
+      if (planResult == null || planResult.blockers.isNotEmpty || _migrating) {
+        return;
+      }
+      final options = await showAnimatedAppDialog<MigrationRunOptions>(
+        context: context,
+        builder: (context) => _MigrationConfirmDialog(plan: planResult.plan),
+      );
+      if (options == null || !mounted) return;
+      setState(() {
+        _migrating = true;
+        _cancelRequested = false;
+        _migrationProgress = 0;
+        _migrationMessage = '准备迁移...';
+        _lastExecution = null;
+        _error = null;
+      });
+      final result = await _service.executePlan(
+        planResult.plan,
+        targetRootPath: options.targetRootPath,
+        desktopShortcutAppIds: options.desktopShortcutAppIds,
+        shouldCancel: () => _cancelRequested,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() {
+            _migrationProgress = progress.value;
+            _migrationMessage = progress.message;
+          });
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _lastExecution = result;
+        // 计划只执行一次，重试前重新读取磁盘和应用状态。
+        _lastPlan = null;
+        _migrating = false;
+        _migrationProgress = 1;
+        _migrationMessage = result.hasFailure ? '迁移完成，部分失败' : '迁移完成';
+      });
+      await _loadRecovery();
+      if (!mounted) return;
+      await _showMigrationResult(result);
+    } on Object {
+      if (mounted) {
         setState(() {
-          _migrationProgress = progress.value;
-          _migrationMessage = progress.message;
+          _migrating = false;
+          _lastPlan = null;
+          _error = '迁移遇到错误，请检查事务记录及目标目录。';
         });
-      },
-    );
-    if (!mounted) return;
-    setState(() {
-      _lastExecution = result;
-      _migrating = false;
-      _migrationProgress = 1;
-      _migrationMessage = result.hasFailure ? '迁移完成，部分失败' : '迁移完成';
-    });
-    await _showMigrationResult(result);
-  }
+        await _loadRecovery();
+      }
+    }
+  });
 
   Future<void> _showMigrationResult(MigrationExecutionResult result) async {
     final kind = result.migrated.isEmpty && result.failed.isNotEmpty
@@ -279,17 +427,9 @@ class _AppMigrationPageState extends State<AppMigrationPage> {
     await showTaskResultDialog(
       context: context,
       kind: kind,
-      title: title,
-      message:
-          '成功 ${result.migrated.length} 个，失败 ${result.failed.length} 个。',
-      details: [
-        ...result.migrated.take(2).map((name) => '已迁移：$name'),
-        ...result.failed.take(2).map((name) => '失败：$name'),
-        ...result.messages
-            .where((line) => !result.migrated.any(line.contains) &&
-                !result.failed.any(line.contains))
-            .take(2),
-      ],
+      title: result.cancelled ? '迁移已取消' : title,
+      message: '成功 ${result.migrated.length} 个，失败 ${result.failed.length} 个。',
+      details: [...result.messages],
     );
   }
 }

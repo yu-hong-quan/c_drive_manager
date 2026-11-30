@@ -85,8 +85,7 @@ class CleanupExecutionResult {
   final int failedFiles;
   final String? errorCode;
 
-  bool get isSpaceInsufficient =>
-      errorCode == 'QUARANTINE_SPACE_INSUFFICIENT';
+  bool get isSpaceInsufficient => errorCode == 'QUARANTINE_SPACE_INSUFFICIENT';
 
   int get releasedBytes => deletedBytes + quarantinedBytes;
 }
@@ -98,6 +97,9 @@ class CleanupService {
 
   final Map<String, String> _environment;
 
+  /// 原生引擎可用时才执行文件写入。
+  bool get canClean => NativeBridge.isAvailable;
+
   Future<List<CleanupCategoryResult>> scan({
     AppSettings? settings,
     bool Function()? shouldCancel,
@@ -107,11 +109,13 @@ class CleanupService {
     final prefs = settings ?? AppSettings.defaults();
     if (NativeBridge.isAvailable) {
       onProgress?.call(0.05);
-      final raw = NativeBridge.instance.call('cleanup.scan', {
-        'scanMode': prefs.scanMode,
-        'skipLargeFiles': prefs.skipLargeFiles,
-        'gameMode': prefs.gameMode,
-      }) as List<dynamic>;
+      final raw =
+          (await NativeBridge.runCancellable('cleanup.scan', {
+                'scanMode': prefs.scanMode,
+                'skipLargeFiles': prefs.skipLargeFiles,
+                'gameMode': prefs.gameMode,
+              }, shouldCancel))
+              as List<dynamic>;
       onProgress?.call(1);
       return raw.map(_categoryFromJson).toList();
     }
@@ -137,21 +141,23 @@ class CleanupService {
         selectedItems.add({
           'path': file.path,
           'bytes': file.bytes,
+          'modifiedMs': file.modified.millisecondsSinceEpoch,
           'category': category.rule.id,
           'recoverable': category.rule.recoverable,
-          if (category.rule.recoverable) 'retentionDays': settings.quarantineDays,
+          if (category.rule.recoverable)
+            'retentionDays': settings.quarantineDays,
         });
       }
     }
 
     if (NativeBridge.isAvailable) {
       onProgress?.call(0.05, 0);
-      final raw = NativeBridge.instance.call('cleanup.clean', {
+      final raw = await NativeBridge.runCancellable('cleanup.clean', {
         'items': selectedItems,
         'quarantineDays': settings.quarantineDays,
         if (settings.quarantinePath.trim().isNotEmpty)
           'quarantinePath': settings.quarantinePath,
-      });
+      }, shouldCancel);
       final result = CleanupExecutionResult(
         deletedBytes: (raw['deletedBytes'] as num?)?.toInt() ?? 0,
         deletedFiles: (raw['deletedFiles'] as num?)?.toInt() ?? 0,
@@ -175,22 +181,20 @@ class CleanupService {
       errorCode: 'ENGINE_UNAVAILABLE',
     );
   }
+
   CleanupCategoryResult _categoryFromJson(dynamic raw) {
     final map = Map<String, dynamic>.from(raw as Map);
     final ruleMap = Map<String, dynamic>.from(map['rule'] as Map);
-    final files =
-        (map['files'] as List? ?? const [])
-            .map((item) {
-              final file = Map<String, dynamic>.from(item as Map);
-              return CleanupFileItem(
-                path: file['path']?.toString() ?? '',
-                bytes: (file['bytes'] as num?)?.toInt() ?? 0,
-                modified: DateTime.fromMillisecondsSinceEpoch(
-                  (file['modifiedMs'] as num?)?.toInt() ?? 0,
-                ),
-              );
-            })
-            .toList();
+    final files = (map['files'] as List? ?? const []).map((item) {
+      final file = Map<String, dynamic>.from(item as Map);
+      return CleanupFileItem(
+        path: file['path']?.toString() ?? '',
+        bytes: (file['bytes'] as num?)?.toInt() ?? 0,
+        modified: DateTime.fromMillisecondsSinceEpoch(
+          ((file['modifiedMs'] ?? file['modified_ms']) as num?)?.toInt() ?? 0,
+        ),
+      );
+    }).toList();
     return CleanupCategoryResult(
       rule: CleanupRule(
         id: ruleMap['id']?.toString() ?? '',
@@ -229,6 +233,7 @@ class CleanupService {
       if (shouldCancel?.call() ?? false) break;
       onRuleStarted?.call(rule.id);
       final files = <CleanupFileItem>[];
+      final seen = <String>{};
       var bytes = 0;
       var skipped = 0;
       for (final root in rule.roots) {
@@ -239,7 +244,10 @@ class CleanupService {
             followLinks: false,
           )) {
             if (shouldCancel?.call() ?? false) break;
-            if (entity is! File) continue;
+            if (entity is! File ||
+                !seen.add(entity.path.replaceAll('/', r'\').toLowerCase())) {
+              continue;
+            }
             try {
               final stat = await entity.stat();
               bytes += stat.size;
@@ -274,11 +282,20 @@ class CleanupService {
   }
 
   List<CleanupRule> _dartRules() {
-    final tempRoots = [
+    final paths = [
       _environment['TEMP'],
       _environment['TMP'],
       _join(_environment['WINDIR'], 'Temp'),
-    ].whereType<String>().map(Directory.new).toList();
+    ].whereType<String>();
+    final roots = <String, Directory>{
+      for (final path in paths)
+        path
+            .replaceAll('/', r'\')
+            .replaceFirst(RegExp(r'\\+$'), '')
+            .toLowerCase(): Directory(
+          path,
+        ),
+    }.values.toList();
     return [
       CleanupRule(
         id: 'system_temp',
@@ -288,7 +305,7 @@ class CleanupService {
         risk: CleanupRisk.safe,
         defaultSelected: true,
         recoverable: false,
-        roots: tempRoots,
+        roots: roots,
       ),
     ];
   }

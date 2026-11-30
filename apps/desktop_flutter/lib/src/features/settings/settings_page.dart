@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../platform/desktop_task.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/ui_assets.dart';
 import '../../theme/theme_controller.dart';
@@ -18,6 +19,7 @@ class _SettingsPageState extends State<SettingsPage> {
   AppSettings _settings = AppSettings.defaults();
   bool _loading = true;
   bool _saving = false;
+  int _pathFieldRevision = 0;
   String? _message;
 
   @override
@@ -54,18 +56,20 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
             )
           else
-            _SettingsGrid(
-              sections: [
-                _generalSection(),
-                _quarantineSection(),
-                _performanceSection(),
-                _privacySection(),
-                _updateSection(),
-              ],
+            AbsorbPointer(
+              absorbing: _saving,
+              child: _SettingsGrid(
+                sections: [
+                  _generalSection(),
+                  _quarantineSection(),
+                  _performanceSection(),
+                  _privacySection(),
+                ],
+              ),
             ),
           const SizedBox(height: 18),
           _ActionBar(
-            saving: _saving,
+            saving: _saving || _loading,
             message: _message,
             onSave: _save,
             onReset: _reset,
@@ -83,7 +87,7 @@ class _SettingsPageState extends State<SettingsPage> {
       children: [
         _SwitchRow(
           title: '开机启动',
-          subtitle: '当前版本先保存偏好，安装器接入后生效。',
+          subtitle: '登录 Windows 后自动打开 C 盘管家。',
           value: _settings.launchOnStartup,
           onChanged: (value) =>
               _update(_settings.copyWith(launchOnStartup: value)),
@@ -115,6 +119,7 @@ class _SettingsPageState extends State<SettingsPage> {
               _update(_settings.copyWith(quarantineDays: value)),
         ),
         _PathRow(
+          key: ValueKey(_pathFieldRevision),
           title: '隔离根目录',
           subtitle: '留空则自动优先选择非 C 盘；空间不足时不会自动永久删除。',
           value: _settings.quarantinePath,
@@ -146,7 +151,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         _SwitchRow(
           title: '游戏模式',
-          subtitle: '降低扫描让步频率，减少前台应用卡顿。',
+          subtitle: '扫描时主动让出处理时间，减少前台应用卡顿。',
           value: _settings.gameMode,
           onChanged: (value) => _update(_settings.copyWith(gameMode: value)),
         ),
@@ -162,41 +167,12 @@ class _SettingsPageState extends State<SettingsPage> {
       children: [
         _SwitchRow(
           title: '隐藏敏感路径',
-          subtitle: '详情和日志中优先显示脱敏路径。',
+          subtitle: '在清理明细和隔离记录中隐藏文件所在目录。',
           value: _settings.hideSensitivePaths,
           onChanged: (value) =>
               _update(_settings.copyWith(hideSensitivePaths: value)),
         ),
-        _SwitchRow(
-          title: '日志仅本机保存',
-          subtitle: 'V1 不上传文件名、路径、账号或消息内容。',
-          value: _settings.localLogsOnly,
-          onChanged: (value) =>
-              _update(_settings.copyWith(localLogsOnly: value)),
-        ),
-      ],
-    );
-  }
-
-  Widget _updateSection() {
-    return _SettingsSection(
-      icon: Icons.system_update_alt_outlined,
-      title: '更新',
-      children: [
-        _DropdownRow(
-          title: '更新通道',
-          value: _settings.updateChannel,
-          items: const {'stable': '稳定版', 'beta': '测试版'},
-          onChanged: (value) =>
-              _update(_settings.copyWith(updateChannel: value)),
-        ),
-        _SwitchRow(
-          title: '自动检查规则更新',
-          subtitle: '关闭后核心功能仍保持离线可用。',
-          value: _settings.autoCheckRules,
-          onChanged: (value) =>
-              _update(_settings.copyWith(autoCheckRules: value)),
-        ),
+        const Text('操作记录保存在本机。'),
       ],
     );
   }
@@ -217,28 +193,33 @@ class _SettingsPageState extends State<SettingsPage> {
     });
   }
 
-  Future<void> _updateThemeMode(String value) async {
+  void _updateThemeMode(String value) {
     final next = _settings.copyWith(themeMode: value);
     setState(() {
       _settings = next;
       _message = value == 'dark' ? '已切换到黑夜主题' : '已切换到白天主题';
     });
-    await AppThemeController.instance.setThemeMode(value);
+    AppThemeController.instance.setThemeMode(value);
   }
 
-  Future<void> _save() async {
+  Future<void> _save() => DesktopTask.run(() async {
     setState(() => _saving = true);
-    await _service.save(_settings);
-    if (!mounted) return;
-    setState(() {
-      _saving = false;
-      _message = '设置已保存';
-    });
-  }
+    try {
+      await _service.save(_settings);
+      if (mounted) setState(() => _message = '设置已保存');
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _message = error.message);
+    } on Object {
+      if (mounted) setState(() => _message = '设置保存失败，请检查目录权限后重试。');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  });
 
   void _reset() {
     setState(() {
       _settings = AppSettings.defaults();
+      _pathFieldRevision++;
       _message = '已恢复默认，保存后生效';
     });
     AppThemeController.instance.setThemeMode(_settings.themeMode);
@@ -497,6 +478,7 @@ class _DropdownRow extends StatelessWidget {
 
 class _PathRow extends StatelessWidget {
   const _PathRow({
+    super.key,
     required this.title,
     required this.subtitle,
     required this.value,

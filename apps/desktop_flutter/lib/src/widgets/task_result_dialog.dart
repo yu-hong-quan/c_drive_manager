@@ -18,6 +18,7 @@ Future<void> showTaskResultDialog({
     context: context,
     builder: (dialogContext) {
       return AlertDialog(
+        scrollable: true,
         contentPadding: const EdgeInsets.fromLTRB(28, 28, 28, 18),
         content: _TaskResultBody(
           kind: kind,
@@ -36,7 +37,7 @@ Future<void> showTaskResultDialog({
   );
 }
 
-class _TaskResultBody extends StatefulWidget {
+class _TaskResultBody extends StatelessWidget {
   const _TaskResultBody({
     required this.kind,
     required this.title,
@@ -50,98 +51,75 @@ class _TaskResultBody extends StatefulWidget {
   final List<String> details;
 
   @override
-  State<_TaskResultBody> createState() => _TaskResultBodyState();
-}
-
-class _TaskResultBodyState extends State<_TaskResultBody>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 520),
-  )..forward();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final color = switch (widget.kind) {
+    final color = switch (kind) {
       TaskResultKind.success => AppColors.primary,
       TaskResultKind.partial => const Color(0xFFC9852A),
       TaskResultKind.failure => const Color(0xFFD93025),
     };
-    final icon = switch (widget.kind) {
+    final icon = switch (kind) {
       TaskResultKind.success => Icons.check_circle_rounded,
       TaskResultKind.partial => Icons.warning_amber_rounded,
       TaskResultKind.failure => Icons.cancel_rounded,
     };
 
-    return ScaleTransition(
-      scale: CurvedAnimation(parent: _controller, curve: Curves.easeOutBack),
-      child: FadeTransition(
-        opacity: CurvedAnimation(parent: _controller, curve: Curves.easeOut),
-        child: SizedBox(
-          width: 360,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 72,
-                height: 72,
-                decoration: BoxDecoration(
-                  color: color.withValues(alpha: 0.12),
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(icon, size: 40, color: color),
-              ),
-              const SizedBox(height: 18),
-              Text(
-                widget.title,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.w800,
-                  color: color,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                widget.message,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 15,
-                  color: AppColors.muted,
-                  height: 1.45,
-                ),
-              ),
-              if (widget.details.isNotEmpty) ...[
-                const SizedBox(height: 14),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      for (final line in widget.details.take(4))
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: Text(
-                            '· $line',
-                            style: const TextStyle(
-                              fontSize: 13,
-                              color: AppColors.text,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
+    return SizedBox(
+      width: 360,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 72,
+            height: 72,
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.12),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(icon, size: 40, color: color),
           ),
-        ),
+          const SizedBox(height: 18),
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+              color: color,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            message,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 15,
+              color: AppColors.muted,
+              height: 1.45,
+            ),
+          ),
+          if (details.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final line in details)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        '· $line',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: Theme.of(context).colorScheme.onSurface,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

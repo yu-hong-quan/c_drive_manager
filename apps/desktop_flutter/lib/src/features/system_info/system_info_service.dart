@@ -109,7 +109,9 @@ class SystemInfoService {
               '${_string(cpu['NumberOfCores'], '--')} / '
               '${_string(cpu['NumberOfLogicalProcessors'], '--')}',
           '当前频率': '${_string(cpu['CurrentClockSpeed'], '--')} MHz',
-          '实时使用率': '${_string(cpu['LoadPercentage'], '--')}%',
+          '使用率': cpu['LoadPercentage'] == null
+              ? '未知'
+              : '${cpu['LoadPercentage']}%',
         },
       ),
       memory: memory,
@@ -123,7 +125,7 @@ class SystemInfoService {
     try {
       // 优先走 Rust FFI；失败时回退 PowerShell，保证页面可用。
       if (NativeBridge.isAvailable) {
-        final raw = NativeBridge.instance.call('system_info.get');
+        final raw = await NativeBridge.callAsync('system_info.get');
         return Map<String, dynamic>.from(raw as Map);
       }
     } on Object {
@@ -134,19 +136,20 @@ class SystemInfoService {
 
   Future<Map<String, dynamic>> _loadPowerShellSnapshot() async {
     const script = r'''
-$os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture,LastBootUpTime,TotalVisibleMemorySize,FreePhysicalMemory
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+$os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture,@{Name='LastBootUpTime';Expression={$_.LastBootUpTime.ToString('o')}},TotalVisibleMemorySize,FreePhysicalMemory
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name,NumberOfCores,NumberOfLogicalProcessors,CurrentClockSpeed,LoadPercentage
 $disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,FileSystem,Size,FreeSpace
 $displays = Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate
 [pscustomobject]@{ os=$os; cpu=$cpu; disks=@($disks); displays=@($displays) } | ConvertTo-Json -Depth 4 -Compress
 ''';
-    final result = await Process.run('powershell', [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      script,
-    ]);
+    final result = await Process.run(
+      'powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
     if (result.exitCode != 0) {
       throw const SystemInfoException('系统信息读取失败');
     }
@@ -205,7 +208,7 @@ $displays = Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHo
   }
 
   String _formatCimDate(String value) {
-    final parsed = DateTime.tryParse(value);
+    final parsed = DateTime.tryParse(value)?.toLocal();
     if (parsed == null) return value;
     return '${parsed.year}-${_two(parsed.month)}-${_two(parsed.day)} '
         '${_two(parsed.hour)}:${_two(parsed.minute)}';

@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 /// Persisted application settings for the desktop client.
 class AppSettings {
   const AppSettings({
@@ -43,10 +45,15 @@ class AppSettings {
           json['launchOnStartup'] as bool? ?? defaults.launchOnStartup,
       minimizeToTray:
           json['minimizeToTray'] as bool? ?? defaults.minimizeToTray,
-      quarantineDays: _readInt(json['quarantineDays'], defaults.quarantineDays),
+      quarantineDays: _readInt(
+        json['quarantineDays'],
+        defaults.quarantineDays,
+      ).clamp(1, 30),
       quarantinePath:
           json['quarantinePath'] as String? ?? defaults.quarantinePath,
-      scanMode: json['scanMode'] as String? ?? defaults.scanMode,
+      scanMode: const {'light', 'balanced', 'deep'}.contains(json['scanMode'])
+          ? json['scanMode'] as String
+          : defaults.scanMode,
       skipLargeFiles:
           json['skipLargeFiles'] as bool? ?? defaults.skipLargeFiles,
       gameMode: json['gameMode'] as bool? ?? defaults.gameMode,
@@ -129,8 +136,16 @@ class AppSettings {
   }
 }
 
-/// Stores settings under APPDATA so preferences survive app restarts.
+/// 将设置保存到当前用户的 APPDATA，并提供已保存的路径显示偏好。
 class SettingsService {
+  static final _hidePaths = ValueNotifier(true);
+  static ValueListenable<bool> get hidePaths => _hidePaths;
+
+  /// 在启动时发布持久化的路径显示偏好。
+  Future<void> initializePrivacy() async {
+    _hidePaths.value = (await load()).hideSensitivePaths;
+  }
+
   Future<AppSettings> load() async {
     final file = await _settingsFile();
     if (!await file.exists()) return AppSettings.defaults();
@@ -146,9 +161,51 @@ class SettingsService {
   Future<void> save(AppSettings settings) async {
     final file = await _settingsFile();
     await file.parent.create(recursive: true);
-    await file.writeAsString(
+    final path = settings.quarantinePath;
+    if (path.isNotEmpty &&
+        (!RegExp(r'^[A-Za-z]:[\\/][^\\/]').hasMatch(path) ||
+            path.split(RegExp(r'[\\/]')).any((part) => part == '..'))) {
+      throw const FormatException('隔离根目录需要填写本地盘中的绝对目录。');
+    }
+    final temporary = File('${file.path}.$pid.tmp');
+    final previous = await load();
+    await temporary.writeAsString(
       const JsonEncoder.withIndent('  ').convert(settings.toJson()),
+      flush: true,
     );
+    final updateStartup =
+        Platform.isWindows &&
+        previous.launchOnStartup != settings.launchOnStartup;
+    try {
+      if (updateStartup) await _setStartup(settings.launchOnStartup);
+      try {
+        await temporary.rename(file.path);
+      } on FileSystemException {
+        if (updateStartup) await _setStartup(previous.launchOnStartup);
+        rethrow;
+      }
+      _hidePaths.value = settings.hideSensitivePaths;
+    } finally {
+      if (await temporary.exists()) await temporary.delete();
+    }
+  }
+
+  // 保存设置时才更新当前用户的启动项，无需提升权限。
+  Future<void> _setStartup(bool enabled) async {
+    const key = r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run';
+    const name = 'CDriveManager';
+    if (!enabled) {
+      final existing = await Process.run('reg.exe', ['query', key, '/v', name]);
+      if (existing.exitCode != 0) return;
+    }
+    final args = [enabled ? 'add' : 'delete', key, '/v', name, '/f'];
+    if (enabled) {
+      args.addAll(['/t', 'REG_SZ', '/d', '"${Platform.resolvedExecutable}"']);
+    }
+    final result = await Process.run('reg.exe', args);
+    if (result.exitCode != 0) {
+      throw const FileSystemException('无法更新开机启动设置。');
+    }
   }
 
   Future<File> _settingsFile() async {
